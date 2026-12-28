@@ -127,14 +127,18 @@ namespace Service
     //     from the Govee app behind our back; the refresh bounds how
     //     long either can leave a segment showing a stale colour.
     //
-    // Commit protocol: Plan() computes, the caller writes each returned
-    // group and calls Commit(mask, r, g, b) for the ones that went out,
-    // recording the colour actually sent (the representative), not the
-    // per-segment target — the lamp shows the representative, so the
-    // delta test must compare against it or a grouped segment could sit
-    // a full tolerance away from its target forever. If a write fails
-    // the caller drops the connection and Reset()s the planner on the
-    // next connect, so a partial plan never survives into a new session.
+    // Commit protocol: Plan() computes, the caller hands each returned
+    // group to the stack and calls Commit(mask, r, g, b) for the ones it
+    // issued, recording the colour actually sent (the representative),
+    // not the per-segment target — the lamp shows the representative, so
+    // the delta test must compare against it or a grouped segment could
+    // sit a full tolerance away from its target forever. Since v1.10.0
+    // the caller is the writer thread and commits at ISSUE time: any
+    // write whose fate turns out worse than issued fails the whole
+    // session, and the planner is discarded with it (a fresh planner
+    // plans the next connection), so a partial plan never survives into
+    // a new session. The 5 s full refresh bounds the remaining gap — a
+    // frame the stack accepts but the lamp drops.
     sealed class GoveeZonePlanner
     {
         public const int ColourTolerance = 5;
@@ -195,8 +199,8 @@ namespace Service
             return groups.ToArray();
         }
 
-        // Record that a frame with this mask and colour was written: the
-        // masked segments now show exactly this colour.
+        // Record that a frame with this mask and colour was handed to
+        // the stack: the masked segments now show exactly this colour.
         public void Commit(ulong mask, byte r, byte g, byte b)
         {
             for (int s = 0; s < _segmentCount; s++)
