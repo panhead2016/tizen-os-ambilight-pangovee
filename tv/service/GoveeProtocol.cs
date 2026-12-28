@@ -46,6 +46,22 @@ namespace Service
             return Finish(frame);
         }
 
+        // The keep-alive an encrypted (aes_rc4_psk) session sends every 2 s:
+        // the H6098's profile in govee-ble-local (profile '203') names
+        // heartbeat code 0, i.e. an 0xAA query frame with domain 0, and the
+        // lamp echoes it (identical plaintext in the 2026-12-28 frames log).
+        // The firmware drops a link with no write for ~10 s, so a held
+        // session must never go quiet (govee-ble-local const.py,
+        // HEARTBEAT_INTERVAL). Sent encrypted, like every post-handshake
+        // frame.
+        public static byte[] Heartbeat()
+        {
+            var frame = new byte[FrameSize];
+            frame[0] = 0xAA;
+            frame[1] = 0x00;
+            return Finish(frame);
+        }
+
         // A static RGB colour for the segments selected by mask. The mask is
         // least-significant-bit first: segment n (1-based) is bit n-1, serialised
         // little-endian (protocol/converters.py:139-148). Kelvin is zero for an
