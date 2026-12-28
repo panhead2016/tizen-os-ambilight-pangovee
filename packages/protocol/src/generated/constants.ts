@@ -124,6 +124,8 @@ export const constants = {
     outputsKey: 'outputs',
     /** ServiceCaptureSettings JSON of a `set-capture` command. */
     captureKey: 'capture',
+    /** ServiceGoveeMode JSON of a `set-govee` command. */
+    goveeKey: 'govee',
     /** Optional request id of a `command` request, echoed in its reply. */
     idKey: 'id',
     /** Reply value with the ServiceStatus JSON. */
