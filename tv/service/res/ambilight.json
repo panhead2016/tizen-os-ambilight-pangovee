@@ -22,5 +22,17 @@
     "imageWidth": 64,      // size of the image synthesised from the edge samples
     "imageHeight": 36,
     "fullFrame": false     // experimental: send the video itself (160×90) when there is a picture (docs/HYPERHDR.md)
+  },
+
+  // Drive a Govee TV backlight directly over Bluetooth LE from the TV (no camera,
+  // no Govee cloud). First draft: the whole strip gets the frame's average colour.
+  // Target model: Govee RGBIC TV Backlight 3S, H6098 — see GOVEE_NOTES.md for what
+  // is and isn't verified about that model.
+  "govee": {
+    "enabled": true,
+    "namePrefix": "Govee_H6098",  // advertised BLE name prefix the scan looks for
+    "address": "",                // BLE address ("AA:BB:CC:DD:EE:FF"); set it to skip the scan
+    "brightness": 100,            // 0–100, sent once per connection as the master brightness
+    "segmentCount": 14            // segments the colour mask covers; 14 is the H6097/H6099 family value — UNVERIFIED for H6098
   }
 }
