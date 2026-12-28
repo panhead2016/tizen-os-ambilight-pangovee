@@ -3166,4 +3166,32 @@ switch.)
 
 ### Ship record
 
-(filled in after the build)
+82 content commits ending at **c6f664ef** ("release:
+v1.15.0 (tv/scripts/make_package.sh)"). Build run
+**52300012671** — the **TV package job succeeded** and
+produced the artifact below; the run's overall conclusion is
+failure for exactly one stale CI step (next paragraph).
+https://github.com/panhead2016/tizen-os-ambilight-pangovee/actions/runs/52300012671
+Artifact `tv-package` (default), `ambilight-tv-v1.15.0.wgt`,
+**261,192 bytes**, SHA-256
+**02779a98fc7fe7c76119b0e8ed4a0d4b7ecec03179c4454621f920f0b2c5ab92**
+— verified against the artifact's SHA256SUMS-tv.txt and
+saved to the goal's `files/` folder.
+
+Known CI wart, not a product defect: the service
+compile-check job still contains the upstream step "Decode
+our HyperHDR messages with flatc against HyperHDR's schema",
+which decodes sample messages of the HyperHDR output this
+release removed — it fails because those samples are gone,
+by design. Every other step in that job (API6 compile, the
+full unit suite, the contract check) passes, and every
+other job passes. The step is already deleted in the local
+`.github/workflows/build.yml`, but the connector token
+cannot push workflow files (403, no workflow scope), so the
+deletion lands whenever Dalton next pushes that file
+himself or grants the token the workflow scope. The local
+`tv/scripts/make_package.sh` fix (no longer requiring
+Google.FlatBuffers.dll in the .tpk) DID land — that was the
+fix that let the package job succeed. Next step is Dalton's:
+install v1.15.0 (own certificate) and run the retest
+protocol above.
