@@ -90,21 +90,24 @@ namespace Service
 
             // ---- the tracker: the reap abandons the OLDEST write past
             // the bound, frees its slot, and hands back its descriptor.
+            // (The bound is a TryAbandon parameter; the production
+            // caller passes AbandonBoundMs — 200 ms since v1.12.1 —
+            // and these checks run at that value.)
             var reap = new GoveeWriteTracker(4);
             long old = reap.Begin("colour", t0, 0x07UL, -1, null);
             long young = reap.Begin("heartbeat", t0 + 500);
-            Check(!reap.TryAbandon(t0 + 1500, 1500, out _),
+            Check(!reap.TryAbandon(t0 + 200, 200, out _),
                 "tracker: no abandon at exactly the bound (a write has that long)");
-            Check(reap.TryAbandon(t0 + 1501, 1500, out var abOld)
+            Check(reap.TryAbandon(t0 + 201, 200, out var abOld)
                   && abOld.Id == old && abOld.Kind == "colour" && abOld.Mask == 0x07UL
-                  && abOld.OutstandingMs == 1501 && abOld.RetryPlain == null,
+                  && abOld.OutstandingMs == 201 && abOld.RetryPlain == null,
                 "tracker: past the bound the oldest write is abandoned, with its rollback descriptor");
             Check(reap.InFlight == 1, "tracker: the abandon frees the slot");
             Check(!reap.Complete(old),
                 "tracker: an abandoned write's late completion finds no entry (it is swallowed)");
-            Check(!reap.TryAbandon(t0 + 1501, 1500, out _),
+            Check(!reap.TryAbandon(t0 + 201, 200, out _),
                 "tracker: one abandon per reap call, and the younger write is not past the bound yet");
-            Check(reap.TryAbandon(t0 + 2001, 1500, out var abYoung)
+            Check(reap.TryAbandon(t0 + 701, 200, out var abYoung)
                   && abYoung.Id == young && abYoung.Kind == "heartbeat",
                 "tracker: the next-oldest write is abandoned in its turn");
             Check(reap.InFlight == 0, "tracker: both abandons drained the tracker");
@@ -112,7 +115,7 @@ namespace Service
             // A write that completed in time can never be abandoned.
             var done = new GoveeWriteTracker(1);
             long dw = done.Begin("colour", t0);
-            Check(done.Complete(dw) && !done.TryAbandon(t0 + 99_000, 1500, out _),
+            Check(done.Complete(dw) && !done.TryAbandon(t0 + 99_000, 200, out _),
                 "tracker: a completed write cannot be abandoned");
 
             // The descriptor carries a one-shot's retry frame and a
@@ -120,16 +123,16 @@ namespace Service
             var carry = new GoveeWriteTracker(1);
             var powerFrame = new byte[] { 0x33, 0x01, 0x01 };
             long shot = carry.Begin("power", t0, 0, -1, powerFrame);
-            Check(carry.TryAbandon(t0 + 2000, 1500, out var abShot)
+            Check(carry.TryAbandon(t0 + 2000, 200, out var abShot)
                   && abShot.Id == shot && ReferenceEquals(abShot.RetryPlain, powerFrame),
                 "tracker: a one-shot's abandon carries its retry frame");
             long paint = carry.Begin("colour", t0, GoveeProtocol.AllSegmentsMask(14), 42, null);
-            Check(carry.TryAbandon(t0 + 2000, 1500, out var abPaint)
+            Check(carry.TryAbandon(t0 + 2000, 200, out var abPaint)
                   && abPaint.Id == paint && abPaint.Generation == 42 && abPaint.Mask == GoveeProtocol.AllSegmentsMask(14),
                 "tracker: a strip paint's abandon carries its generation and mask");
 
             reap.Clear();
-            Check(reap.InFlight == 0 && !reap.TryAbandon(t0 + 99_000, 1500, out _)
+            Check(reap.InFlight == 0 && !reap.TryAbandon(t0 + 99_000, 200, out _)
                   && reap.Begin("colour", t0) > 0,
                 "tracker: clear forgets everything (a torn-down session's writes are gone)");
 
