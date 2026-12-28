@@ -1198,3 +1198,15 @@ Install v1.8.0 (restarts the service), log receiver running, and:
    ~2 in the first minute. Fewer is the mitigation working; the same
    rate means pacing wasn't the lever and the next step is a lower
    zone rate — the log decides, loudly either way.
+
+Shipped: pushed as 17 commits ending at `00a87c78` (package.json
+"release: v1.8.0"); `GoveeZones.cs`, `GoveeBleOutput.cs` and
+`OutputConfig.cs` verified byte-exact on read-back. Build run
+https://github.com/panhead2016/tizen-os-ambilight-pangovee/actions/runs/52245560120
+— conclusion **success**. Default `tv-package` artifact:
+`ambilight-tv-v1.8.0.wgt`, 294,482 bytes, SHA-256
+`e588f12efd8bb1e1432f0d821aaa029a332c8ae119de0fbba083d05039c97c9c`
+(matched the artifact's own SHA256SUMS-tv.txt), saved to the goal's
+`files/` folder. Next step is Dalton's: install it, run the split
+red/blue orientation check in the retest section above, and watch the
+stall rate in the log.
