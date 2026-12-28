@@ -233,7 +233,7 @@
       "title": "GoveeOutputEnabled",
       "type": "object",
       "additionalProperties": false,
-      "required": ["enabled", "target", "deviceName", "deviceAddress", "connected", "framesSent", "writeErrors", "lastError"],
+      "required": ["enabled", "target", "deviceName", "deviceAddress", "connected", "framesSent", "writeErrors", "notifications", "lastError"],
       "properties": {
         "enabled": { "const": true },
         "target": { "type": "string", "description": "What the output looks for: the configured BLE address, or the advertised-name prefix." },
@@ -242,6 +242,7 @@
         "connected": { "type": "boolean", "description": "The GATT connection is open and the control characteristic was resolved." },
         "framesSent": { "type": "integer", "minimum": 0, "description": "Colour frames written since the output started. GATT writes are without response: written, not necessarily applied." },
         "writeErrors": { "type": "integer", "minimum": 0, "description": "Failed connection attempts and writes." },
+        "notifications": { "type": "integer", "minimum": 0, "description": "Notifications received on the read characteristic since the output started." },
         "lastError": { "type": ["string", "null"], "description": "Message of the last failure." }
       }
     },
