@@ -43,7 +43,13 @@ namespace Service
     // counts REPAINTS, not writes — a burst of up to MaxBurst colour
     // writes per slot — because the paint frame (GoveeZones.cs's
     // GoveePaintPlanner) made a zone repaint a fixed 4 writes and the
-    // per-write slot starved it (see the cap's own comment).
+    // per-write slot starved it (see the cap's own comment). Since
+    // v1.14.1 the stats accumulator also counts the interval's paint
+    // SETS (repaints the planner latched), so the status line can put
+    // the write count and the repaint count side by side: on the
+    // 14-segment layout a clean interval's writes sit near sets×4,
+    // and a window where writes run far ahead of that is a window of
+    // abandon retries, not repaints.
 
     // One desired strip state, published by the worker (planner side) and
     // consumed by the writer. Immutable: a state is never mutated after
@@ -115,6 +121,7 @@ namespace Service
         private long _sumMs;
         private long _maxMs;
         private long _abandons;
+        private long _sets;
 
         public void Record(long latencyMs)
         {
@@ -132,6 +139,26 @@ namespace Service
         public void RecordAbandon()
         {
             lock (_gate) _abandons++;
+        }
+
+        // A paint set was latched (v1.14.1): the planner emitted one
+        // complete repaint. Drained separately from the write figures
+        // (DrainSets) so the two counters can be read side by side in
+        // the status line without changing Drain's shape for its other
+        // consumers.
+        public void RecordSet()
+        {
+            lock (_gate) _sets++;
+        }
+
+        public long DrainSets()
+        {
+            lock (_gate)
+            {
+                long sets = _sets;
+                _sets = 0;
+                return sets;
+            }
         }
 
         // The interval's figures, resetting the accumulator. avgMs is the
