@@ -165,6 +165,23 @@ namespace Service
             var rest = pp.Plan(distinct, 3100);
             Check(rest.Length == 13 && rest[0].Mask == (1UL << 1), "planner: an uncommitted group stays dirty");
 
+            // ---- Uncommit (v1.11.0): an abandoned write's commit rolls
+            // back to unknown, so exactly its segments are replanned —
+            // no others, and the rollback alone does not force a full
+            // repaint.
+            var up = new GoveeZonePlanner(14, tol, GoveeZonePlanner.FullRefreshMs);
+            up.Reset();
+            CommitAll(up, up.Plan(distinct, 5000));
+            Check(up.Plan(distinct, 5100).Length == 0, "planner: committed colours are stable before the rollback");
+            up.Uncommit(0x07UL);   // segments {0,1,2}
+            var replan = up.Plan(distinct, 5200);
+            Check(replan.Length == 3 && replan[0].Mask == 0x01UL && replan[1].Mask == 0x02UL && replan[2].Mask == 0x04UL,
+                "planner: an uncommitted group is replanned, exactly its segments");
+            CommitAll(up, replan);
+            Check(up.Plan(distinct, 5300).Length == 0, "planner: a recommitted group is stable again");
+            up.Uncommit(GoveeProtocol.AllSegmentsMask(14));
+            Check(up.Plan(distinct, 5400).Length == 14, "planner: uncommitting everything repaints everything");
+
             // ---- full refresh: due on the cadence, not before.
             var fp = new GoveeZonePlanner(14, tol, 5000);
             var uniform = ZoneTargets(s => ((byte)50, (byte)60, (byte)70));
