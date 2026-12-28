@@ -344,10 +344,22 @@ namespace Service
         public string Encryption { get; internal set; } = EncryptionNone;
         public bool UseEncryption => Encryption == EncryptionAesRc4Psk;
 
+        // Per-segment zones (v1.8.0, GoveeZones.cs): the capture perimeter is
+        // walked clockwise from the top-left corner (EdgeFrame), and
+        // ZoneStart is the walk position of segment 0 — the default 11 is
+        // the left side's bottom sample, i.e. segment 0 at the bottom-left
+        // corner (front view) with the walk running clockwise from there.
+        // ZoneFlip mirrors the walk (segment 0 at the mirrored corner,
+        // running counter-clockwise) for a strip installed the other way
+        // round. Both only take effect on the 14-segment layout; any other
+        // SegmentCount keeps the whole-strip average.
+        public int ZoneStart { get; internal set; } = 11;
+        public bool ZoneFlip { get; internal set; }
+
         public bool SameAs(GoveeSettings other) =>
             other != null && Enabled == other.Enabled && NamePrefix == other.NamePrefix
             && Address == other.Address && Brightness == other.Brightness && SegmentCount == other.SegmentCount
-            && Encryption == other.Encryption;
+            && Encryption == other.Encryption && ZoneStart == other.ZoneStart && ZoneFlip == other.ZoneFlip;
 
         internal GoveeSettings Copy() => new GoveeSettings
         {
@@ -357,6 +369,8 @@ namespace Service
             Brightness = Brightness,
             SegmentCount = SegmentCount,
             Encryption = Encryption,
+            ZoneStart = ZoneStart,
+            ZoneFlip = ZoneFlip,
         };
 
         // Lenient parse of res/ambilight.json's govee section.
@@ -375,6 +389,8 @@ namespace Service
             s.Address = OutputConfig.GetString(obj, "address", s.Address, "govee", warnings, ref valid);
             s.Brightness = OutputConfig.GetInt(obj, "brightness", s.Brightness, 0, 100, "govee", warnings, ref valid);
             s.SegmentCount = OutputConfig.GetInt(obj, "segmentCount", s.SegmentCount, 1, GoveeProtocol.MaxSegmentsInColourMask, "govee", warnings, ref valid);
+            s.ZoneStart = OutputConfig.GetInt(obj, "zoneStart", s.ZoneStart, 0, GoveeZoneMap.LayoutSegments - 1, "govee", warnings, ref valid);
+            s.ZoneFlip = OutputConfig.GetBool(obj, "zoneFlip", false, "govee", warnings);
             string encryption = OutputConfig.GetString(obj, "encryption", "", "govee", warnings, ref valid);
             switch ((encryption ?? "").Trim().ToLowerInvariant())
             {
