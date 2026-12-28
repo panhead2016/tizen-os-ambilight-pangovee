@@ -2490,3 +2490,129 @@ the service), log receiver running, the rotating-gradient test
 video plus the solids check — then judge the tracking by eye
 against points 1–2 above, with `capped=`, the write rate and the
 disconnect count from the log behind it.
+
+## v1.14.0 paint frames (Dalton's find; shipped 2026-12-28)
+
+### The external source — and why it changes the frame, not the theory
+
+Dalton found **github.com/theoryofchao/govee-tv-backlight-sync**
+(public, MIT; an Android TV app for the Govee **H2A41**, published
+2026-12-27). Its `Protocol.java` + `docs/findings.md` were read
+directly. Their measured findings, on their TV + strip:
+
+- A **"paint" frame** (`33 05 15 04`, sub-op 4) carries **four
+  segments' exact RGB in one 20-byte message**: bytes 0–4 =
+  `33 05 15 04 <page+1>`, bytes 5–16 = 4 × RGB in segment order,
+  zero padding to byte 18, XOR checksum at byte 19 — the same
+  frame envelope our GoveeProtocol already uses.
+- 14 segments = **4 pages** (4+4+4+2; the last page carries two
+  segments + zero padding). "One paint command per four segments
+  updates the whole strip in 4 messages"; "sending one colour at a
+  time was slower" (their wording for our masked-frame approach).
+- Their TV app sustained **14.4 updates/s** at the 15/s setting and
+  **19.4 updates/s** at the 30/s setting, with strip replies
+  **~0.06 s**; a TV-side test connection held **206 s** without a
+  drop.
+- Their strip is also 14 segments starting bottom-left clockwise —
+  same physical layout as the H6098.
+
+Their transport encryption (AES-GCM "V2") differs from this lamp's
+`aes_rc4_psk` session — irrelevant: the paint frame is a plaintext
+command wrapped by whatever session carries it, exactly like our
+existing `33 05 15 01` masked-colour frames.
+
+**The open empirical question this build answers, and nothing
+else: does the H6098 firmware accept sub-op 4?** If it does, a
+full repaint costs 4 writes instead of up to 14 masked writes
+(v1.8.0-era traffic) — and, just as importantly, each page's four
+segments change **atomically in one frame**, which no masked plan
+could ever guarantee.
+
+### What changed
+
+- **`GoveeProtocol.PaintPage(page, segmentRgb)`** — builds the
+  paint frame (page 0-based in the API, 1-based in the frame;
+  refuses empty / >4-segment pages).
+- **`GoveePaintPlanner`** (new, in GoveeZones.cs) — paint operates
+  on the **final per-segment array**, the same array the masked
+  planner consumed: capture points are translated to strip
+  segments by the existing zone mapping (`zoneStart`/`zoneFlip`)
+  FIRST, then pages cover consecutive segments in strip order
+  (page 1 = segments 0–3, page 2 = 4–7, page 3 = 8–11, page 4 =
+  12–13). **Delta discipline at PAGE level**: a page is (re)sent
+  only if any of its segments differ from the committed state by
+  more than the existing tolerance (5). Commit per page on issue;
+  the v1.11.0 abandon semantics apply per page — an abandoned page
+  is uncommitted (mask of its segments) and resends whole. The 5 s
+  full refresh is a per-page pending bitmask: a refresh repaints
+  all 4 pages, and a refresh tick landing while pages are still
+  pending leaves the debt in place (pages never get silently
+  marked clean).
+- **`ColourWrite`** — the writer's colour group is now a small
+  struct (Plain / Mask / Generation / StripPaint / Page / PageRgb)
+  so masked and paint frames share one send path. WriterSession
+  carries exactly one of Planner / PaintPlanner; zones use paint,
+  everything else is byte-identical to v1.13.0.
+- **The masked `GoveeZonePlanner` stays in the tree** as the
+  documented fallback: reverting to v1.13.0 behaviour is one
+  construction site in `BeginSession`.
+- **Cap treatment**: the v1.13.0 cap was per-WRITE (1 per 100 ms),
+  sized for 6–14-write repaints; keeping it per-write under paint
+  would stretch one repaint to ~400 ms and re-create the v1.13.0
+  staleness by construction. `GoveeColourCap` now allows a
+  **burst of up to 4 colour writes per 100 ms slot** — exactly one
+  full paint repaint per slot. The slot deadline is set by the
+  burst's first write and never moved by later writes; when the
+  plan exhausts mid-burst the writer closes the burst early
+  (`EndBurst`), which buys no extra rate. No banking: the ceiling
+  is **≤10 full repaints/s and ≤40 writes/s**, below the external
+  project's measured sustained 14.4–19.4 updates/s. Heartbeats and
+  connect one-shots stay exempt; `capped=` in the status line
+  keeps its meaning (bursts refused).
+- **Unchanged**: whole-strip fallback (masked/static frames —
+  paint is zones-only), heartbeats, one-shots, 200 ms abandon
+  bound, cluster guard, traffic watchdog, session/encryption,
+  honest-status UI, status JSON (`writes=` now counts paint pages
+  for zones; `framesSent` likewise).
+
+### Tests
+
+New `GoveePaintTests.cs` (36 checks): frame format with
+independently computed checksum vectors (page 0 full page XOR =
+0xEA; page 3 short page = 0x24), builder refusals, page
+partition/masks including a 10-segment generality case, page
+delta (one segment change dirties only its page), tolerance
+boundary, partial commit, abandon resend, refresh cadence +
+interrupted-refresh debt, CommitUniform parity. Cap tests in
+GoveeWriterTests rewritten for burst semantics. Local validation:
+API6 check build **0 warnings / 0 errors**; full suite **ALL
+TESTS PASSED**; protocol check clean; sync-versions --check
+clean. Byte-exact read-back verified on the four changed service
+files.
+
+### Retest protocol (the binary outcome)
+
+1. **Static split test FIRST** — left half red, right half blue,
+   held still. If the colours don't move, or land scrambled, the
+   H6098 rejects or misreads paint: revert to v1.13.0 behaviour
+   (one construction site) and this section's premise is dead. If
+   the split is correct, paint is accepted AND page/segment order
+   is right — this also settles the zone orientation that was
+   never formally confirmed in the v1.8.0 era.
+2. **The rotating wheel** — expecting full repaints in 4 writes
+   at up to capture rate, with the log's `writes=`/`capped=`/
+   abandons and the disconnect count behind the eye verdict.
+
+### Ship record
+
+Build run **52275665250** (head e15d16b4) — TV service (compile
+check) ✓ success, TV package / Hybrid .wgt ✓ success, Protocol ✓,
+overall run conclusion success.
+https://github.com/panhead2016/tizen-os-ambilight-pangovee/actions/runs/52275665250
+Artifact `tv-package` (default), `ambilight-tv-v1.14.0.wgt`,
+**300,312 bytes**, SHA-256
+**202291e06c841b9e8e478a416115a4ecb3696af28726ea3a9b5a6c0f7104d44d**
+— verified against the artifact's SHA256SUMS-tv.txt and saved to
+the goal's `files/` folder. Next step is Dalton's: install
+v1.14.0 (restarts the service), log receiver running, split test
+first, then the wheel.
