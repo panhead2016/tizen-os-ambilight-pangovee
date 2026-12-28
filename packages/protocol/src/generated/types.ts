@@ -904,6 +904,8 @@ export interface ServiceStatus {
   esp32: Esp32OutputStatus
   /** TCP output to HyperHDR. */
   hyperhdr: HyperHdrOutputStatus
+  /** Missing from services without the Govee BLE output. */
+  govee?: GoveeOutputStatus
   /**
    * The output settings in effect (what `set-outputs` sets), for showing and editing them. An
    * invalid HyperHDR section in res/ambilight.json shows here as `enabled: false`.
@@ -1330,3 +1332,36 @@ export const HyperHdrEdgesWhyValues = ['disconnected', 'noPicture', 'dark', 'sta
 
 /** TCP output to HyperHDR. */
 export type HyperHdrOutputStatus = OutputDisabled | HyperHdrOutputEnabled
+
+export interface GoveeOutputEnabled {
+  enabled: true
+  /** What the output looks for: the configured BLE address, or the advertised-name prefix. */
+  target: string
+  /**
+   * Advertised name of the lamp found by scanning; null when an address is configured or none was
+   * found yet.
+   */
+  deviceName: string | null
+  /** BLE address of the lamp; null until one is found. */
+  deviceAddress: string | null
+  /** The GATT connection is open and the control characteristic was resolved. */
+  connected: boolean
+  /**
+   * Colour frames written since the output started. GATT writes are without response: written, not
+   * necessarily applied.
+   *
+   * @minimum 0
+   */
+  framesSent: number
+  /**
+   * Failed connection attempts and writes.
+   *
+   * @minimum 0
+   */
+  writeErrors: number
+  /** Message of the last failure. */
+  lastError: string | null
+}
+
+/** Bluetooth LE output to a Govee TV backlight. */
+export type GoveeOutputStatus = OutputDisabled | GoveeOutputEnabled
