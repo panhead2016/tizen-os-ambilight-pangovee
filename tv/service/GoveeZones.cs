@@ -206,6 +206,49 @@ namespace Service
             return groups.ToArray();
         }
 
+        private int _page;            // page the next search starts from
+
+        // The segments of the next four-segment page that needs sending,
+        // or 0 when the lamp is up to date. Pages take turns.
+        public ulong NextPage(byte[] targetRgb, long nowTicks)
+        {
+            if (_lastFullTicks == long.MinValue || nowTicks - _lastFullTicks >= _fullRefreshMs)
+            {
+                Array.Clear(_known, 0, _known.Length);
+                _lastFullTicks = nowTicks;
+            }
+            int size = GoveeProtocol.SegmentsPerPage;
+            int pages = (_segmentCount + size - 1) / size;
+            for (int k = 0; k < pages; k++)
+            {
+                int page = (_page + k) % pages;
+                ulong mask = 0;
+                bool dirty = false;
+                for (int s = page * size; s < Math.Min((page + 1) * size, _segmentCount); s++)
+                {
+                    mask |= 1UL << s;
+                    dirty |= !_known[s] || Differs(s, targetRgb[3 * s], targetRgb[3 * s + 1], targetRgb[3 * s + 2]);
+                }
+                if (dirty) return mask;
+            }
+            return 0;
+        }
+
+        // Record that a page was handed to the stack.
+        public void CommitPage(ulong mask, byte[] targetRgb)
+        {
+            for (int s = 0; s < _segmentCount; s++)
+            {
+                if ((mask & (1UL << s)) == 0) continue;
+                Commit(1UL << s, targetRgb[3 * s], targetRgb[3 * s + 1], targetRgb[3 * s + 2]);
+            }
+            int last = 0;
+            for (int s = 0; s < _segmentCount; s++)
+                if ((mask & (1UL << s)) != 0) last = s;
+            int pages = (_segmentCount + GoveeProtocol.SegmentsPerPage - 1) / GoveeProtocol.SegmentsPerPage;
+            _page = (last / GoveeProtocol.SegmentsPerPage + 1) % pages;
+        }
+
         // Record that a frame with this mask and colour was handed to
         // the stack: the masked segments now show exactly this colour.
         public void Commit(ulong mask, byte r, byte g, byte b)
