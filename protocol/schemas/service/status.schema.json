@@ -233,7 +233,7 @@
       "title": "GoveeOutputEnabled",
       "type": "object",
       "additionalProperties": false,
-      "required": ["enabled", "target", "deviceName", "deviceAddress", "connected", "session", "zones", "framesSent", "writeErrors", "notifications", "lastError"],
+      "required": ["enabled", "target", "deviceName", "deviceAddress", "connected", "session", "zones", "stateSince", "framesSent", "writeErrors", "notifications", "lastError"],
       "properties": {
         "enabled": { "const": true },
         "target": { "type": "string", "description": "What the output looks for: the configured BLE address, or the advertised-name prefix." },
@@ -242,6 +242,7 @@
         "connected": { "type": "boolean", "description": "The GATT connection is open and the control characteristic was resolved." },
         "session": { "type": "string", "enum": ["none", "aes_rc4_psk"], "description": "The BLE session in effect: none (plaintext frames) or aes_rc4_psk (the encrypted session the Govee Home app uses, negotiated per connection)." },
         "zones": { "type": "integer", "minimum": 0, "description": "Per-segment colour zones in use: the segment count when the output sends per-segment colours (the 14-segment layout), or 0 when the whole strip gets one averaged colour. Missing from services older than 1.8.0." },
+        "stateSince": { "type": "integer", "minimum": 0, "description": "Epoch milliseconds of the last connection-state change (output start, session established, session lost). The app measures the current state's age from it: a fresh outage shows as a reconnect in flight and only becomes an error once it persists. Missing from services older than 1.8.1." },
         "framesSent": { "type": "integer", "minimum": 0, "description": "Colour frames written since the output started. GATT writes are without response: written, not necessarily applied." },
         "writeErrors": { "type": "integer", "minimum": 0, "description": "Failed connection attempts and writes." },
         "notifications": { "type": "integer", "minimum": 0, "description": "Notifications received on the read characteristic since the output started." },
