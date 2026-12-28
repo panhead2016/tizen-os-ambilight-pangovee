@@ -30,6 +30,7 @@ namespace Service
             GoveeCryptoTests();
             GoveeWatchdogTests();
             GoveeZonesTests();
+            GoveePaintTests();
             GoveeWriterTests();
             ConfigTests();
             CommandConfigTests();

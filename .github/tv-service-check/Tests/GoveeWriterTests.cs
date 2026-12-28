@@ -165,32 +165,58 @@ namespace Service
             window.RecordAbandon(t0 + GoveeAbandonGuard.WindowMs + 1, out _, out int winLate);
             Check(winLate == 2, "guard: an abandon older than the window ages out of the count");
 
-            // ---- the colour-rate cap (v1.13.0): one colour write per
-            // slot, slots spent never banked. The writer peeks with
-            // IsOpen and records a successful issue with Consume; the
-            // arithmetic below is the whole contract.
+            // ---- the colour-rate cap (v1.13.0; repaint bursts since
+            // v1.14.0): the gate works in repaints, not writes — a
+            // burst of up to MaxBurst colour writes per slot, the slot
+            // measured from the burst's first write, slots spent never
+            // banked. The writer peeks with IsOpen, records a
+            // successful issue with Consume, and closes a finished
+            // repaint early with EndBurst; the arithmetic below is the
+            // whole contract.
             var cap = new GoveeColourCap();
-            Check(GoveeColourCap.SlotMs == 100, "cap: the slot is 100 ms (10 colour writes/second)");
-            Check(cap.IsOpen(t0) && cap.NextSlotTicks == 0,
-                "cap: a fresh gate is open (a session's first colour write is immediate)");
-            Check(cap.IsOpen(t0) && cap.NextSlotTicks == 0,
-                "cap: asking does not consume the slot");
+            Check(GoveeColourCap.SlotMs == 100, "cap: the slot is 100 ms (10 repaint bursts/second)");
+            Check(GoveeColourCap.MaxBurst == 4, "cap: a burst is 4 colour writes (one full paint repaint)");
+            Check(cap.IsOpen(t0) && cap.NextSlotTicks == 0 && !cap.InBurst,
+                "cap: a fresh gate is open (a session's first burst is immediate)");
+            Check(cap.IsOpen(t0) && cap.NextSlotTicks == 0 && !cap.InBurst,
+                "cap: asking does not consume anything");
             cap.Consume(t0);
-            Check(cap.NextSlotTicks == t0 + GoveeColourCap.SlotMs && !cap.IsOpen(t0 + 99),
-                "cap: an issue closes the gate until the slot ends");
-            Check(cap.IsOpen(t0 + 100), "cap: the gate reopens exactly one slot after the issue");
+            Check(cap.InBurst && cap.NextSlotTicks == t0 + GoveeColourCap.SlotMs,
+                "cap: a burst's first write opens the burst and sets the slot from its start");
+            Check(cap.IsOpen(t0 + 1), "cap: mid-burst the gate stays open (the repaint's other writes may follow)");
+            cap.Consume(t0 + 25);
+            cap.Consume(t0 + 50);
+            Check(cap.NextSlotTicks == t0 + 100,
+                "cap: later writes of a burst do not move its slot (bursts are measured from their start)");
+            cap.Consume(t0 + 75);
+            Check(!cap.InBurst && !cap.IsOpen(t0 + 99) && cap.IsOpen(t0 + 100),
+                "cap: the MaxBurst-th write closes the burst until one slot after the burst started");
             cap.Consume(t0 + 100);
-            Check(!cap.IsOpen(t0 + 199) && cap.IsOpen(t0 + 200),
-                "cap: slots chain from each issue, not from a fixed grid");
+            Check(cap.NextSlotTicks == t0 + 200 && cap.InBurst,
+                "cap: bursts chain from each burst's start, not from a fixed grid");
+            // EndBurst: a repaint that finishes early (the plan ran
+            // out) closes its burst — but buys no rate: the next burst
+            // still waits for the slot the finished one opened.
+            var early = new GoveeColourCap();
+            early.Consume(t0);
+            early.EndBurst();
+            Check(!early.InBurst && !early.IsOpen(t0 + 50) && early.IsOpen(t0 + 100),
+                "cap: an early-closed burst still holds its slot (no extra rate for finishing fast)");
             // No banking: after a long quiet stretch the gate is open
-            // ONCE — the next issue starts a fresh slot, so a burst of
-            // pent-up groups cannot drain back-to-back.
+            // ONCE — the next issue opens a fresh burst with a normal
+            // slot, so pent-up repaints cannot drain back-to-back.
             var idle = new GoveeColourCap();
             idle.Consume(t0);
+            idle.EndBurst();
             Check(idle.IsOpen(t0 + 60_000), "cap: after a quiet stretch the gate is open");
             idle.Consume(t0 + 60_000);
-            Check(idle.NextSlotTicks == t0 + 60_100 && !idle.IsOpen(t0 + 60_050),
-                "cap: an idle gate banks nothing (the post-idle issue opens a normal slot)");
+            Check(idle.NextSlotTicks == t0 + 60_100 && idle.IsOpen(t0 + 60_000),
+                "cap: an idle gate banks nothing (the post-idle burst opens a normal slot, with its full room)");
+            idle.Consume(t0 + 60_000);
+            idle.Consume(t0 + 60_000);
+            idle.Consume(t0 + 60_000);
+            Check(!idle.InBurst && !idle.IsOpen(t0 + 60_050),
+                "cap: the post-idle burst is a normal burst — its fourth write closes it like any other");
 
             // ---- the interpolator (v1.12.0; RETAINED BUT UNWIRED
             // since v1.13.0 — these checks pin the class's arithmetic,
