@@ -78,6 +78,15 @@ namespace Service
             stats.Record(50);
             stats.Drain(out long c4, out long a4, out long m4, out long ab4);
             Check(c4 == 1 && ab4 == 2, "stats: abandons drain with the interval and reset with it");
+            // Paint sets (v1.14.1) are counted on their own drain, so
+            // the status line can read repaints against writes without
+            // the write drain's shape changing.
+            Check(stats.DrainSets() == 0, "stats: an interval with no sets drains as zero sets");
+            stats.RecordSet();
+            stats.RecordSet();
+            stats.RecordSet();
+            Check(stats.DrainSets() == 3, "stats: latched sets drain with the interval");
+            Check(stats.DrainSets() == 0, "stats: the set drain resets the counter");
 
             // ---- the tracker: the budget is a hard cap.
             var tracker = new GoveeWriteTracker(2);
