@@ -873,3 +873,328 @@ matched the artifact's own SHA256SUMS-tv.txt), saved to the goal's
 receiver, and look for `GoveeConnected … session=aes_rc4_psk` holding
 with the strip following the screen; the Outputs screen's new Govee
 card and the Diagnostics outputs area should show the same state.
+
+## v1.7.1 watchdog (2026-12-28)
+
+v1.7.0 on the TV: the encrypted session genuinely worked — `GoveeConnected …
+session=aes_rc4_psk`, 766 frames sent / 0 failed, 823 notifications over
+~2 minutes — and then the Govee side went completely silent: no
+`GoveeDisconnected`, no error, no reconnect, `lastError` never set, while the
+rest of the service logged normally for 8+ minutes. The app showed "Not
+connected" (the GATT state had flipped) with no error anywhere. Dalton did
+not pull the TV's power and won't; each install restarts the service.
+
+### The mechanism (code read of v1.7.0, file/line evidence)
+
+1. **The killer — an unbounded wait in `WritePacket`** (`GoveeBleOutput.cs`,
+   v1.7.0 line ~562): `client.WriteValueAsync(write).GetAwaiter().GetResult()`
+   with no timeout. When the link dropped (~00:28:3x) the Tizen stack never
+   completed the in-flight write task — no result, no fault — so the worker
+   blocked in `GetResult()` forever and never returned to the loop head.
+   Every recovery path lives on the far side of that call, in the worker:
+   `Drop()` / `ScheduleReconnect()` are the only places that set `_lastError`
+   and log `GoveeDisconnected`, and the worker is also the only reader of
+   `_dropReason`. Hence: frames frozen at 766 with **0 failed** (the blocked
+   write neither returned nor faulted), no error recorded, no reconnect —
+   the exact observed signature.
+2. **The only witness kept silent**: the `ConnectionStateChanged` handler
+   (framework thread) DID fire — that's why the UI state flipped to "Not
+   connected" — but the v1.7.0 handler only set `_dropReason` + `_wake` for
+   the (dead) worker: no log line, no `_lastError`. Nothing in the log
+   timeline marks the moment the link died.
+3. **Second unbounded wait, same pattern**: the CCCD subscribe write in
+   `Connect()` (v1.7.0 line ~271), also a bare `GetAwaiter().GetResult()`.
+4. **Silent decrypt failures**: the notification handler's session drain was
+   `try { cipher.Decrypt(raw); } catch { }` — failures swallowed with no
+   trace (an armor gap, not the killer).
+5. Ruled out by the same read: `GoveeCrypto.FrameCipher` is stateless per
+   call (the RC4 schedule is cloned per apply) — no lock/deadlock there;
+   `ConnectAsync` (10 s), `ReadValueAsync` (10 s), `DisconnectAsync` (1 s)
+   and `TakeNotification` were already bounded. Dalton's force-close/reopen
+   of the app changed nothing because the UI app and the service are
+   separate programs.
+
+### The fixes (all in GoveeBleOutput.cs + new GoveeWatchdog.cs)
+
+- **No unbounded waits in the Govee path.** `GoveeTaskWait.Result(task,
+  timeoutMs, token, what)` (in `GoveeWatchdog.cs`, pure .NET so the test
+  suite covers it): `Task.Wait(timeout)` → `TimeoutException` naming the
+  operation; once Wait returns true, `GetResult()` is non-blocking; a
+  faulted task's `AggregateException` is unwrapped to the real exception.
+  `WritePacket` and the CCCD write now use it with **WriteTimeoutMs =
+  3000** (healthy NoResponse writes complete in milliseconds; 3 s is far
+  under both the watchdog threshold and the lamp's ~10 s quiet-link drop).
+  A timed-out write throws → the worker's existing catch → `Drop` /
+  `ScheduleReconnect`. The abandoned task belongs to a client being torn
+  down anyway.
+- **Watchdog** (`GoveeWatchdog` decision class + a `WatchdogLoop` thread in
+  the output, 1 s cadence): tracks progress — `WritePacket` success records
+  "write", a sent heartbeat records "heartbeat", any lamp notification
+  records "ack", the CCCD subscribe records "subscribe", client creation
+  Activates. **Stall threshold 10 s** = five missed 2 s heartbeats; the lamp
+  firmware itself drops a link with no write for ~10–11 s, so 10 s of no
+  progress means the session is already dead or the worker is stuck
+  somewhere no single timeout covers — sooner would fire on transient stack
+  slowness, later would only delay the reconnect. On a trip (latched once
+  per episode; the latch resets on the next progress) it sets `_lastError`,
+  logs a loud **`GoveeWatchdog`** event (stall ms + last progress kind +
+  frame/notification counts) and calls the same `Drop()` the worker uses
+  (now serialized under a teardown lock, since worker and watchdog can both
+  arrive), routing through the existing backoff reconnect. `CloseClient()`
+  Deactivates the watchdog; a failed `Connect()` deactivates it too.
+- **No silent state changes**: `OnConnectionStateChanged` now logs every
+  transition as **`GoveeLink`** (state + address + result + a stale-client
+  marker) and, for the current client disconnecting, records
+  `_lastError = "Bluetooth connection lost"` itself — even if the worker is
+  the thing that died.
+- **Exception armor**: `OnReadValueChanged` is fully wrapped; a decrypt
+  failure logs **`GoveeNotifyError`** with the notification length and
+  leading-bytes hex; any other handler failure logs the same event. The
+  scan-result handler is armored the same way (logged at most once per scan
+  — results arrive in a flood).
+- **Periodic status log**: **`GoveeStatus`** every ~30 s while connected
+  (frames, notifications, last-ack age ms, session), so a future stall
+  shows up as the line stopping, with the last-ack age already large in the
+  final one.
+- Tests: `GoveeWatchdogTests.cs` (11 checks: inactive never trips, no trip
+  at exactly the threshold, trip reports stall + kind, latch once per
+  episode, progress restarts the clock and re-arms, deactivated never
+  trips; taskwait returns completed results, times out on a never-completing
+  task naming the operation, unwraps a faulted task's real exception).
+  Local validation before pushing: API6 check build green (0 warnings /
+  0 errors, warnaserror) and the full suite green ("ALL TESTS PASSED").
+
+### UI quality pass (Dalton: the v1.7.0 Govee presentation was "very ugly")
+
+Before (v1.7.0): `.out-cards` was a **3-column grid**; the Govee card was a
+bolt-on squeezed into the third column — header with no state element, a
+plain dot row (`.out-conn`), and a 3-fact mini-grid (Device / Session /
+Frames sent) crammed into ~500 px. The squeeze also forced `.out-buttons`
+(the ESP32 card's action buttons) into a single stacked column.
+`status.ts`'s `goveeRow` buried a recorded error in the detail of a plain
+"Not connected" (and a failure before any address was known fell through to
+"Searching"), and **Home never rendered a Govee row at all**.
+
+After (v1.7.1):
+- **Layout**: `.out-cards` is now 2 columns × `minmax(0,1fr) auto` — ESP32
+  and HyperHDR share the top row; the Govee card is **full-width below**
+  (`.out-card-wide`, `grid-column: 1 / -1`). `.out-buttons` is back to
+  2-across.
+- **Outputs card**: first-class, same treatment as the stock controller
+  items — the header's right slot (where the other cards carry their
+  switch) now carries a **`StatusPill`** with the row's verdict; the dot
+  row is gone; the facts are the same five Diagnostics reports, in a roomy
+  5-column grid (`.out-facts-wide`): Device / Address / Session
+  ("aes_rc4_psk · encrypted", the Diagnostics wording) / Frames sent
+  ("766 · 0 failed") / Notifications. The `lastError` block under the facts
+  already existed in v1.7.0 — what was missing was the service ever
+  recording an error; now the handler and the watchdog both do.
+- **Wording** (`goveeRow`, shared by all three surfaces): a recorded
+  `lastError` now outranks the address check → value **"Error"**, detail
+  `name · lastError` (the HyperHDR row's order); then deviceAddress →
+  "Not connected"; else "Searching"; connected → "Connected".
+- **Home**: the header summary now includes the Govee pill (via `goveeRow`)
+  whenever the output is enabled — previously Home showed no Govee state.
+- **Diagnostics**: the Govee block already mirrored the other output blocks
+  (StatusLine + Facts incl. Last error); it inherits the corrected row.
+  Still report-only everywhere; the desktop-preview mock is unchanged (same
+  status fields, no new ones). App `tsc --noEmit && vite build` green.
+
+### What the retest should show
+
+Install v1.7.1 (restarts the service), log receiver running, play a
+**bright** video (the v1.7.0 window's capture source was the app's own dark
+screens, so its "froze on white" is weak colour evidence — the colour path
+was deliberately NOT redesigned on it). Expect: `GoveeConnected …
+session=aes_rc4_psk`, `GoveeStatus` lines every ~30 s, the strip following
+the picture for minutes, the Outputs card + Home pill showing Connected.
+If the link ever drops or stalls again, the log must now show `GoveeLink`
+(the transition), `GoveeWatchdog` (if it was a stall) and
+`GoveeDisconnected` (the reconnect), and the card must show the recorded
+error — silence is the one outcome this build is designed to make
+impossible.
+
+Shipped: build run
+https://github.com/panhead2016/tizen-os-ambilight-pangovee/actions/runs/52242766541
+(final commit e5d3389) — **success**. Default `tv-package` artifact:
+`ambilight-tv-v1.7.1.wgt`, 292,681 bytes, SHA-256
+`2d47e4e12792fa35b2897609796a7deae2618f2430f5dcf2d6c9e8e046942ec5`
+(matched the artifact's own SHA256SUMS-tv.txt), saved to the goal's
+`files/` folder. Changed service files verified byte-exact on read-back
+after pushing.
+
+## v1.8.0 zones (2026-12-28)
+
+v1.7.1 on the TV worked — the encrypted session held, self-healed, and
+the strip followed the picture — but as ONE whole-strip averaged colour:
+Dalton's test video (pink right / teal left) produced a single uniform
+purple wash, and his verdict was the spec for this build: "It's not doing
+individual colors, it's doing the whole bar."
+
+### Workstream 1 — per-segment zones (`tv/service/GoveeZones.cs`, new)
+
+The protocol never lacked the mechanism: the static-colour frame's 7-byte
+mask addresses any subset of segments (ha-govee-led-ble
+`standard_commands.ksy`; H6099 writes its sections exactly this way). The
+v1 driver's `BuildColourFrames` averaged everything into one frame; that
+averaging is what this build removes.
+
+**The mapping.** Both sides are walks around the same rectangle:
+
+- Capture: `EdgeFrame.Rgb` is clockwise from the top-left corner, front
+  view — top H samples left→right, right V top→bottom, bottom H
+  right→left, left V bottom→top. A sample's index IS its clockwise
+  position. On this TV: H=4, V=3, 14 samples; the log's `SideColors`
+  agrees (right[0] is the topmost right sample, left[0] the bottommost
+  left one).
+- Strip: the H6098's app profile (govee-ble-local '203', from the app's
+  `ColorMode14Rect4ReverseSelect`) carries
+  `segment_brightness_groups` {0-2} / {3-6} / {7-9} / {10-13} — runs of
+  3, 4, 3, 4. Against the capture geometry those are exactly side
+  lengths in walk order (vertical 3, horizontal 4, vertical 3,
+  horizontal 4), so segments run consecutively around the perimeter
+  starting at one end of a vertical side.
+
+**Default:** segment 0 at the **bottom-left corner (front view)**,
+running **clockwise**: segments 0-2 up the left side (bottom→top), 3-6
+across the top (left→right), 7-9 down the right side (top→bottom),
+10-13 across the bottom (right→left) — segment→sample table
+`[11,12,13, 0,1,2,3, 4,5,6, 7,8,9,10]`. The reasoning: the group lengths
+force a start at a vertical side's end; the 3S strip's powered end (the
+control-box lead) sits at a bottom corner, which rules out a top start;
+left-vs-right bottom corner is the one coin the evidence doesn't settle
+(the profile class name's "Reverse" hints the app numbers this rectangle
+in a reversed sense, but nothing in the library data says which physical
+corner that puts segment 0 on). That coin is exactly what `zoneFlip`
+exists for.
+
+**Knobs** (govee section of `res/ambilight.json`, parsed like the other
+govee settings, part of `SameAs`/`Copy`):
+
+- `zoneStart` (0-13, default 11): the capture-walk position of segment
+  0. A mapping rotated by one side is a ±3/±4 change here.
+- `zoneFlip` (bool, default false): mirror the walk — segment 0 starts
+  at the mirrored position and the walk runs counter-clockwise
+  (default-start table becomes `[6,5,4, 3,2,1,0, 13,12,11, 10,9,8,7]`).
+  This is the one-value fix if the strip starts at the bottom-right.
+
+Zones engage only when there is evidence for the layout: segmentCount
+14 AND a 14-sample frame. Anything else (another segment count in
+config, a capture backend with a different point count) keeps the
+whole-strip average, so other SKUs and the plaintext path are
+byte-for-byte what they were.
+
+**Grouping, delta, refresh** (`GoveeZonePlanner`, pure and unit-tested):
+
+- Per-segment targets come from the map; segments whose target differs
+  from the colour last committed for them by more than **16 per channel**
+  (≈6% of full scale — above the capture block-means' frame-to-frame
+  jitter, below what a backlight glow makes visible) are dirty.
+- Dirty segments group by target colour within the same tolerance of
+  the group's first member (the representative); one masked frame per
+  group. Commit records the colour actually sent (the representative),
+  so a grouped segment's lamp error stays within the tolerance instead
+  of drifting.
+- A **full refresh every 5 s** replans the whole strip regardless of
+  deltas: the writes are without response, so a dropped frame leaves no
+  trace, and the lamp can be poked from the Govee app behind our back —
+  the refresh bounds the staleness either can cause.
+- The planner resets on every (re)connect: the first frame of a session
+  repaints every segment.
+
+**Cadence and frame budget.** v1.7.1's baseline was ~7.5 writes/s (one
+colour write per capture frame at ~7 fps + the 2 s heartbeat), and the
+stack stalled a write roughly once a minute at that rate. Zones must not
+turn 14 segments into 14 writes × 7 fps. Three brakes, together:
+
+1. Zone updates are paced to **200 ms (5 Hz)** — the worker peeks at the
+   mailbox and waits for the tick; the capture re-offers ~7×/s and the
+   mailbox keeps only the newest, so the tick IS the latest-only
+   coalescing, strengthened. Worst added latency vs. the old path is
+   one tick (~60 ms over the capture period).
+2. Delta + grouping (above): a still scene sends nothing at all; a
+   typical moving scene is 1-4 groups per tick, i.e. 5-20 writes/s in
+   bursts that fall back toward zero as the picture settles — at or
+   below the old sustained rate on average.
+3. Write pacing (workstream 2) caps the instantaneous rate at
+   25 writes/s, so even a pathological tick (14 singleton groups) is
+   spread over ~560 ms instead of hammering the stack in one burst.
+
+`framesSent` now counts frames the lamp was actually written (a zone
+tick that changes nothing writes nothing and is not counted); the
+backoff-reset behaviour is unchanged.
+
+### Workstream 2 — write-stall hardening
+
+v1.7.1 log evidence (2026-12-28): session connected 00:55:36, then
+"GATT write did not complete within 3000 ms" at 00:56:27 (~51 s in) and
+00:56:44 (~15 s after the reconnect) — the watchdog healed each in
+~2 s, but the strip froze during every re-handshake. Code read of the
+write path before changing it:
+
+- Write type: already `NoResponse` (set in `Connect()`, matching the
+  reference) — that candidate was already spent in v1.
+- Queueing: strictly serial — the worker waits for each write to
+  complete before issuing the next, and the mailbox holds one frame.
+  There is no queue to drain; the stall is the stack not completing a
+  single in-flight write.
+- Pacing: none. Writes went out back-to-back at whatever rate the loop
+  produced — at connect (power, brightness, first colour) and at every
+  capture frame, with the 2 s heartbeat interleaved.
+
+The change: **a minimum 40 ms between GATT writes, measured from the
+previous write's completion, enforced in `WritePacket`** — the one path
+every packet takes (colour, heartbeat, handshake, power). 40 ms is at
+or above one BLE connection interval on TV stacks, so the stack always
+gets a full connection event to settle a write before the next arrives;
+it caps the rate at 25 writes/s, comfortably above the zone budget
+above. The 3 s bounded wait and the watchdog stay as the safety net.
+This is a mitigation chosen from the evidence available, not a proven
+cure: the retest measures the stall rate (watch the gap between
+`GoveeConnected` lines and any "did not complete" drops), it does not
+assume it.
+
+### Status / UI
+
+`govee.zones` added to the status (schema + regenerated types + the
+service's `WriteStatus`): the segment count when zones are in use, 0
+for the whole-strip average. The Outputs card gains a **Zones** fact
+("14 segments" / "Whole strip"; the facts grid goes to six columns) and
+Diagnostics gains the same row. A pre-1.8.0 service simply omits the
+field and the card reads "Whole strip".
+
+### Tests
+
+`GoveeZonesTests.cs` (36 checks): the default and flipped walk tables
+and their side assignments against the profile's groups; rotation;
+the no-map fallbacks; per-segment colour extraction; planner first
+paint / delta boundary at exactly the tolerance / grouping against the
+representative / grouping stability / partial commit / full-refresh
+cadence; the planner's masks pinned against the reference static-colour
+frame layout (segments {0,1,2} = mask byte 0x07 at byte 12, checksum
+0x25 for the test colour); the config knobs' defaults, parsing,
+`SameAs`/`Copy` and the out-of-range disable. Local validation before
+pushing: API6 check build 0 warnings / 0 errors (warnaserror), full
+suite ALL TESTS PASSED, protocol check + type-check clean, TV app
+`tsc --noEmit && vite build` clean.
+
+### What the retest should show
+
+Install v1.8.0 (restarts the service), log receiver running, and:
+
+1. **Orientation check first** — a split test picture: **left half of
+   the screen red, right half blue**. Correct default: the TV's left
+   segments glow red, the right segments blue, top-left red / top-right
+   blue, bottom-left red / bottom-right blue. If left and right are
+   swapped, the strip starts at the other bottom corner: `zoneFlip:
+   true` in a follow-up build. If the colours are on the wrong SIDES
+   (e.g. the left side shows the top's colour), the start corner is
+   rotated: a `zoneStart` change. Either fix is one value, by design.
+2. **Zones working**: the Outputs card shows **Zones: 14 segments**;
+   the strip shows different colours per side on ordinary content
+   instead of one wash; `GoveeStatus` lines keep coming every ~30 s.
+3. **Stall rate**: count the "GATT write did not complete" drops over
+   a few minutes of bright, changing video and compare with v1.7.1's
+   ~2 in the first minute. Fewer is the mitigation working; the same
+   rate means pacing wasn't the lever and the next step is a lower
+   zone rate — the log decides, loudly either way.
