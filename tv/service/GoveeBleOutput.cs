@@ -38,12 +38,25 @@ namespace Service
         private const int EchoFilterWindowMs = 2000;
         private const int HeartbeatIntervalMs = 2000;
         private const int MaxQueuedNotifications = 64;
+        // Liveness (v1.7.1, see GoveeWatchdog.cs): no GATT wait is unbounded —
+        // a single write gets 3 s (a healthy no-response write completes in
+        // milliseconds; 3 s is far under the watchdog's 10 s stall threshold
+        // and the lamp's ~10 s quiet-link drop) — and an independent watchdog
+        // thread, checked every second, tears a stalled session down loudly.
+        // While connected, a GoveeStatus line is logged every 30 s so a stall
+        // is visible in the log timeline, not only in the thread list.
+        private const int WriteTimeoutMs = 3000;
+        private const int WatchdogIntervalMs = 1000;
+        private const int StatusLogIntervalMs = 30000;
 
         private readonly GoveeSettings _settings;
         private readonly Action<string, string> _log;
         private readonly AutoResetEvent _wake = new AutoResetEvent(false);
         private readonly CancellationTokenSource _cts = new CancellationTokenSource();
+        private readonly GoveeWatchdog _watchdog = new GoveeWatchdog();
+        private readonly object _teardownLock = new object();
         private Thread _worker;
+        private Thread _watchdogThread;
 
         private EdgeFrame _pending;                 // mailbox, swapped atomically
         private BluetoothGattClient _client;        // owned by the worker thread
@@ -69,6 +82,9 @@ namespace Service
         private HashSet<string> _handshakeEchoes;   // raw wire hex of the handshake frames
         private long _echoFilterUntilTicks;
         private long _nextHeartbeatTicks;           // worker-owned
+        private long _lastNotificationTicks;        // last lamp reply (handler thread writes)
+        private long _nextStatusLogTicks;           // worker-owned
+        private int _scanErrorLogged;               // scan handler logs at most once per scan
         private int _backoffMs = 1000;
         private int _consecutiveFailures;           // reset by the first successful colour write
         private long _framesSent;
@@ -113,6 +129,8 @@ namespace Service
         {
             _worker = new Thread(WorkerLoop) { IsBackground = true, Name = "Govee BLE sender" };
             _worker.Start();
+            _watchdogThread = new Thread(WatchdogLoop) { IsBackground = true, Name = "Govee watchdog" };
+            _watchdogThread.Start();
         }
 
         // An EdgeFrame for the lamp. Never blocks: the newest frame wins.
@@ -136,7 +154,37 @@ namespace Service
             // A scan can run for ScanTimeoutMs; give the worker time to leave it
             // cleanly before the client is closed from here.
             _worker?.Join(ScanTimeoutMs + ConnectTimeoutMs + 1000);
+            _watchdogThread?.Join(2000);
             CloseClient();
+        }
+
+        // The watchdog: an independent thread, because the thing it guards
+        // against is the worker itself being stuck. Once a second it asks the
+        // (pure, unit-tested) GoveeWatchdog whether a live session has made
+        // no progress for the stall threshold; on a trip it records the error
+        // and forces the same teardown + reconnect the worker's own error
+        // paths use, so the session self-heals and the stall is in the log
+        // (GoveeWatchdog event) instead of being inferable only from silence.
+        private void WatchdogLoop()
+        {
+            var token = _cts.Token;
+            while (!token.IsCancellationRequested)
+            {
+                if (token.WaitHandle.WaitOne(WatchdogIntervalMs)) break;   // cancelled
+                try
+                {
+                    if (Volatile.Read(ref _client) == null) continue;
+                    if (!_watchdog.Evaluate(Environment.TickCount64, out long stallMs, out string kind)) continue;
+                    string reason = Invariant($"watchdog: no Govee progress for {stallMs} ms (last progress: {kind})");
+                    _lastError = reason;
+                    _log("GoveeWatchdog", Invariant($"{reason}; frames={Interlocked.Read(ref _framesSent)} notifications={Interlocked.Read(ref _notifications)} — forcing teardown and reconnect"));
+                    Drop(reason);
+                }
+                catch (Exception ex)
+                {
+                    try { _log("GoveeWatchdog", Invariant($"watchdog check failed: {ex.Message}")); } catch { }
+                }
+            }
         }
 
         private void WorkerLoop()
@@ -161,6 +209,17 @@ namespace Service
                     string reason = _dropReason;
                     if (reason != null) { Drop(reason); continue; }
 
+                    // Periodic liveness line while connected: a future stall
+                    // shows up as this line stopping, with the last-ack age
+                    // already large in the final one.
+                    long statusNow = Environment.TickCount64;
+                    if (statusNow >= _nextStatusLogTicks)
+                    {
+                        _nextStatusLogTicks = statusNow + StatusLogIntervalMs;
+                        long lastNotification = Interlocked.Read(ref _lastNotificationTicks);
+                        _log("GoveeStatus", Invariant($"frames={Interlocked.Read(ref _framesSent)} notifications={Interlocked.Read(ref _notifications)} lastAckAgeMs={(lastNotification == 0 ? -1 : statusNow - lastNotification)} session={(_settings.UseEncryption ? GoveeSettings.EncryptionAesRc4Psk : GoveeSettings.EncryptionNone)}"));
+                    }
+
                     // The encrypted session's heartbeat: fixed-rate every
                     // 2 s while connected, whether or not a colour frame is
                     // pending — the lamp drops a quiet link (see the pacing
@@ -169,6 +228,7 @@ namespace Service
                     if (Volatile.Read(ref _cipher) != null && Environment.TickCount64 >= _nextHeartbeatTicks)
                     {
                         WriteSessionFrame(GoveeProtocol.Heartbeat());
+                        _watchdog.Record("heartbeat", Environment.TickCount64);
                         _nextHeartbeatTicks = Environment.TickCount64 + HeartbeatIntervalMs;
                     }
 
@@ -246,6 +306,7 @@ namespace Service
                     ?? throw new InvalidOperationException($"Govee read characteristic {GoveeProtocol.ReadUuid} not found on {address}");
 
                 Volatile.Write(ref _client, client);
+                _watchdog.Activate(Environment.TickCount64);
                 _write = write;
                 _read = read;
                 _dropReason = null;
@@ -268,8 +329,11 @@ namespace Service
                 var cccd = read.GetDescriptor(GoveeProtocol.CccdUuid)
                     ?? throw new InvalidOperationException($"Govee notification descriptor {GoveeProtocol.CccdUuid} not found on {address}");
                 cccd.Value = new byte[] { 0x01, 0x00 };
-                if (!client.WriteValueAsync(cccd).GetAwaiter().GetResult())
+                // Bounded like every write (GoveeTaskWait): the same
+                // unbounded GetResult() pattern that wedged WritePacket.
+                if (!GoveeTaskWait.Result(client.WriteValueAsync(cccd), WriteTimeoutMs, _cts.Token, "enabling Govee notifications"))
                     throw new InvalidOperationException("enabling Govee notifications returned false");
+                _watchdog.Record("subscribe", Environment.TickCount64);
 
                 // The encrypted session's handshake, before any control
                 // frame; on success _cipher is set and every later frame —
@@ -281,6 +345,7 @@ namespace Service
                 WriteSessionFrame(GoveeProtocol.Power(true));
                 WriteSessionFrame(GoveeProtocol.Brightness(_settings.Brightness));
                 _nextHeartbeatTicks = Environment.TickCount64 + HeartbeatIntervalMs;
+                _nextStatusLogTicks = Environment.TickCount64 + StatusLogIntervalMs;
                 _log("GoveeConnected", _settings.UseEncryption
                     ? Invariant($"{name} ({address}) segments={_settings.SegmentCount} brightness={_settings.Brightness} session={GoveeSettings.EncryptionAesRc4Psk}")
                     : Invariant($"{name} ({address}) segments={_settings.SegmentCount} brightness={_settings.Brightness} marker={markerLabel}"));
@@ -292,6 +357,7 @@ namespace Service
                 ClearSession();
                 try { client.Dispose(); } catch { }
                 Volatile.Write(ref _client, null);
+                _watchdog.Deactivate();
                 _write = null;
                 throw;
             }
@@ -451,26 +517,53 @@ namespace Service
         private void OnReadValueChanged(object sender, ValueChangedEventArgs e)
         {
             Interlocked.Increment(ref _notifications);
-            byte[] raw = e?.Value;
-            if (raw == null || raw.Length == 0) return;
-            if (_handshakePending)
+            // A framework callback must never throw back into the stack: a
+            // lost notification is recoverable, a faulting handler is how a
+            // session corrupts quietly. Everything is wrapped; decrypt
+            // failures are logged with the frame's length and leading bytes
+            // (v1.7.0 swallowed them silently).
+            try
             {
-                lock (_rxLock)
+                byte[] raw = e?.Value;
+                if (raw == null || raw.Length == 0) return;
+                long now = Environment.TickCount64;
+                Interlocked.Exchange(ref _lastNotificationTicks, now);
+                _watchdog.Record("ack", now);
+                if (_handshakePending)
                 {
-                    while (_rxQueue.Count >= MaxQueuedNotifications) _rxQueue.Dequeue();
-                    _rxQueue.Enqueue((byte[])raw.Clone());
+                    lock (_rxLock)
+                    {
+                        while (_rxQueue.Count >= MaxQueuedNotifications) _rxQueue.Dequeue();
+                        _rxQueue.Enqueue((byte[])raw.Clone());
+                    }
+                    _rxSignal.Set();
+                    return;
                 }
-                _rxSignal.Set();
-                return;
+                var cipher = Volatile.Read(ref _cipher);
+                if (cipher != null)
+                {
+                    var echoes = _handshakeEchoes;
+                    if (echoes != null && Environment.TickCount64 < _echoFilterUntilTicks && echoes.Contains(ToHex(raw)))
+                        return;   // a retransmitted handshake reply: noise under the session key
+                    try { cipher.Decrypt(raw); }
+                    catch (Exception dex)
+                    {
+                        _log("GoveeNotifyError", Invariant($"decrypt of a {raw.Length}-byte notification ({LeadingHex(raw)}) failed: {dex.Message}"));
+                    }
+                }
             }
-            var cipher = Volatile.Read(ref _cipher);
-            if (cipher != null)
+            catch (Exception ex)
             {
-                var echoes = _handshakeEchoes;
-                if (echoes != null && Environment.TickCount64 < _echoFilterUntilTicks && echoes.Contains(ToHex(raw)))
-                    return;   // a retransmitted handshake reply: noise under the session key
-                try { cipher.Decrypt(raw); } catch { }
+                try { _log("GoveeNotifyError", Invariant($"notification handler failed: {ex.Message}")); } catch { }
             }
+        }
+
+        private static string LeadingHex(byte[] bytes)
+        {
+            int n = Math.Min(bytes.Length, 4);
+            var head = new byte[n];
+            Array.Copy(bytes, head, n);
+            return ToHex(head) + (bytes.Length > n ? "…" : "");
         }
 
         private void DetachRead()
@@ -492,14 +585,27 @@ namespace Service
 
             _foundAddress = null;
             _foundName = null;
+            Interlocked.Exchange(ref _scanErrorLogged, 0);
             EventHandler<AdapterLeScanResultChangedEventArgs> handler = (sender, e) =>
             {
-                if (_foundAddress != null || e.DeviceData == null) return;
-                string deviceName = DeviceNameOf(e.DeviceData);
-                if (deviceName == null) return;
-                if (!deviceName.StartsWith(_settings.NamePrefix, StringComparison.OrdinalIgnoreCase)) return;
-                _foundName = deviceName;
-                _foundAddress = e.DeviceData.RemoteAddress;
+                // Framework callback: armored like the notification handler,
+                // and logged at most once per scan (results arrive in a flood).
+                try
+                {
+                    if (_foundAddress != null || e.DeviceData == null) return;
+                    string deviceName = DeviceNameOf(e.DeviceData);
+                    if (deviceName == null) return;
+                    if (!deviceName.StartsWith(_settings.NamePrefix, StringComparison.OrdinalIgnoreCase)) return;
+                    _foundName = deviceName;
+                    _foundAddress = e.DeviceData.RemoteAddress;
+                }
+                catch (Exception ex)
+                {
+                    if (Interlocked.Exchange(ref _scanErrorLogged, 1) == 0)
+                    {
+                        try { _log("GoveeScan", Invariant($"scan result handler failed: {ex.Message}")); } catch { }
+                    }
+                }
             };
 
             BluetoothAdapter.ScanResultChanged += handler;
@@ -537,10 +643,26 @@ namespace Service
 
         private void OnConnectionStateChanged(object sender, GattConnectionStateChangedEventArgs e)
         {
-            if (e.IsConnected) return;
-            if (!ReferenceEquals(sender, Volatile.Read(ref _client))) return;   // a stale client
-            _dropReason = "Bluetooth connection lost";
-            _wake.Set();
+            // Runs on a framework thread. Every transition is logged and a
+            // disconnect is recorded in the status HERE — not only when the
+            // worker gets around to it: in v1.7.0 the worker was blocked in
+            // an unbounded write when the link dropped, so this handler was
+            // the only witness and it kept the state change to itself (the
+            // app showed "Not connected" with no error and the log showed
+            // nothing at all).
+            try
+            {
+                bool current = ReferenceEquals(sender, Volatile.Read(ref _client));
+                _log("GoveeLink", Invariant($"state={(e.IsConnected ? "connected" : "disconnected")} address={e.RemoteAddress} result={e.Result}{(current ? "" : " (stale client, ignored)")}"));
+                if (e.IsConnected || !current) return;
+                _lastError = "Bluetooth connection lost";
+                _dropReason = "Bluetooth connection lost";
+                _wake.Set();
+            }
+            catch (Exception ex)
+            {
+                try { _log("GoveeLink", Invariant($"connection-state handler failed: {ex.Message}")); } catch { }
+            }
         }
 
         // A control frame, encrypted under the session key when the session
@@ -559,15 +681,31 @@ namespace Service
             var client = Volatile.Read(ref _client) ?? throw new ObjectDisposedException("govee client");
             var write = _write ?? throw new ObjectDisposedException("govee characteristic");
             write.Value = packet;
-            if (!client.WriteValueAsync(write).GetAwaiter().GetResult())
+            // Bounded on purpose: the unbounded GetResult() here is what
+            // killed v1.7.0 — when the link dropped mid-write the Tizen
+            // stack never completed the task (no result, no fault), so the
+            // worker never came back to observe the drop, and no error,
+            // disconnect or reconnect was ever recorded. A write that has
+            // not completed within WriteTimeoutMs is a failed write: the
+            // exception routes through the worker's Drop/reconnect, the
+            // abandoned task belongs to a client being torn down anyway,
+            // and the watchdog backstops anything this still misses.
+            if (!GoveeTaskWait.Result(client.WriteValueAsync(write), WriteTimeoutMs, _cts.Token, "GATT write"))
                 throw new InvalidOperationException("GATT write returned false");
+            _watchdog.Record("write", Environment.TickCount64);
         }
 
         private void Drop(string reason)
         {
-            _dropReason = null;
-            CloseClient();
-            ScheduleReconnect(reason);
+            // The worker and the watchdog can both arrive here (the watchdog
+            // precisely when the worker cannot); the lock keeps the two
+            // teardowns from interleaving.
+            lock (_teardownLock)
+            {
+                _dropReason = null;
+                CloseClient();
+                ScheduleReconnect(reason);
+            }
         }
 
         private void ScheduleReconnect(string reason)
@@ -586,6 +724,7 @@ namespace Service
         private void CloseClient()
         {
             var client = Interlocked.Exchange(ref _client, null);
+            _watchdog.Deactivate();
             _write = null;
             ClearSession();
             DetachRead();
