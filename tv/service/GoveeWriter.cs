@@ -302,10 +302,11 @@ namespace Service
     // completions land between them. A stack queue-jam has the opposite
     // signature: EVERY write stops completing, so abandons arrive back
     // to back with no completion in between, each costing the full
-    // abandon bound (1500 ms). ClusterLimit consecutive abandons is
+    // abandon bound (200 ms since v1.12.1; 1500 ms before).
+    // ClusterLimit consecutive abandons is
     // therefore the discriminator: under the roulette the chance of 4
     // in a row is ~(1/300)^3 ≈ 4e-8 per abandon — it does not happen —
-    // while in a jam it fires ~6 s after the first wedge, ahead of the
+    // while in a jam it fires ~0.8 s after the first wedge, ahead of the
     // traffic watchdog's 10 s (which the jam would trip anyway; a stray
     // notification can hold the watchdog off, but nothing holds this
     // off except a completion, and a completion is exactly what a jam
