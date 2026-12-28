@@ -144,7 +144,7 @@ namespace Service
     // but the lamp drops.
     sealed class GoveeZonePlanner
     {
-        public const int ColourTolerance = 5;
+        public const int ColourTolerance = 16;
         public const int FullRefreshMs = 5000;
 
         private readonly int _segmentCount;
