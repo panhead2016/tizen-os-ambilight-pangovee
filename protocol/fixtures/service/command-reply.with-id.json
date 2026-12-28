@@ -1,4 +1,4 @@
 {
-  "result": "{\"ok\":false,\"error\":\"invalid outputs: hyperhdr.host is required when hyperhdr.enabled is true\"}",
+  "result": "{\"ok\":false,\"error\":\"invalid outputs: govee.brightness must be an integer 0..100\"}",
   "id": "7"
 }
