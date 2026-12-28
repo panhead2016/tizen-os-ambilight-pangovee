@@ -1,4 +1,3 @@
 {
-  "esp32": { "enabled": true },
-  "hyperhdr": { "enabled": true, "host": "192.168.1.50", "port": 19400, "priority": 150, "fullFrame": true }
+  "govee": { "enabled": true, "brightness": 80, "satBoost": 2.0, "subtitleFilter": false, "zoneStart": 3, "zoneFlip": true }
 }
