@@ -30,6 +30,7 @@
     <Compile Include="../../../tv/service/GoveeCrypto.cs" />
     <Compile Include="../../../tv/service/GoveeWatchdog.cs" />
     <Compile Include="../../../tv/service/GoveeZones.cs" />
+    <Compile Include="../../../tv/service/GoveeWriter.cs" />
     <Compile Include="../../../tv/service/CaptureSettings.cs" />
     <Compile Include="../../../tv/service/SettingsFile.cs" />
     <Compile Include="../../../tv/service/ServiceStatus.cs" />
@@ -46,6 +47,7 @@
     <Compile Include="GoveeCryptoTests.cs" />
     <Compile Include="GoveeWatchdogTests.cs" />
     <Compile Include="GoveeZonesTests.cs" />
+    <Compile Include="GoveeWriterTests.cs" />
     <Compile Include="VideoPlaneTests.cs" />
     <Compile Include="ParallelCaptureTests.cs" />
     <Compile Include="ScreenCaptureTests.cs" />
