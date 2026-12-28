@@ -44,6 +44,25 @@ namespace Service
             wd.Deactivate();
             Check(!wd.Evaluate(t0 + 999_000, out _, out _), "watchdog: deactivated never trips");
 
+            // The traffic definition (v1.11.0): progress is a lamp
+            // notification ("ack") OR a completed write ("write") —
+            // either one alone keeps the session judged alive, because
+            // the lamp is answering or the stack is completing. What a
+            // single wedged write used to do — kill the session at its
+            // own 1.5 s bound — no longer exists; this watchdog is the
+            // only traffic judge.
+            var traffic = new GoveeWatchdog();
+            traffic.Activate(t0);
+            traffic.Record("write", t0 + 9_000);
+            Check(!traffic.Evaluate(t0 + 9_000 + GoveeWatchdog.StallThresholdMs, out _, out _),
+                "watchdog: a write completion alone is traffic (no trip at the threshold)");
+            traffic.Record("ack", t0 + 19_000);
+            Check(!traffic.Evaluate(t0 + 19_000 + GoveeWatchdog.StallThresholdMs, out _, out _),
+                "watchdog: a lamp notification alone is traffic (no trip at the threshold)");
+            Check(traffic.Evaluate(t0 + 19_000 + GoveeWatchdog.StallThresholdMs + 1, out _, out string kind3)
+                  && kind3 == "ack",
+                "watchdog: silence from both is the only trip");
+
             // Bounded wait: a completed task gives its result.
             Check(GoveeTaskWait.Result(Task.FromResult(true), 1000, CancellationToken.None, "test write"),
                 "taskwait: completed task returns its result");
