@@ -29,6 +29,7 @@ namespace Service
             ProtocolTests();
             GoveeCryptoTests();
             GoveeWatchdogTests();
+            GoveeZonesTests();
             ConfigTests();
             CommandConfigTests();
             SavedConfigTests();
