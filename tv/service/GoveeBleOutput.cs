@@ -39,13 +39,28 @@ namespace Service
         private const int HeartbeatIntervalMs = 2000;
         private const int MaxQueuedNotifications = 64;
         // Liveness (v1.7.1, see GoveeWatchdog.cs): no GATT wait is unbounded —
-        // a single write gets 3 s (a healthy no-response write completes in
-        // milliseconds; 3 s is far under the watchdog's 10 s stall threshold
-        // and the lamp's ~10 s quiet-link drop) — and an independent watchdog
-        // thread, checked every second, tears a stalled session down loudly.
-        // While connected, a GoveeStatus line is logged every 30 s so a stall
-        // is visible in the log timeline, not only in the thread list.
-        private const int WriteTimeoutMs = 3000;
+        // a write that has not completed by WriteTimeoutMs is a failed write
+        // (the exception routes through Drop/reconnect, the abandoned task
+        // belongs to a client being torn down anyway, and the watchdog
+        // backstops anything a single timeout misses) — and an independent
+        // watchdog thread, checked every second, tears a stalled session
+        // down loudly. While connected, a GoveeStatus line is logged every
+        // 30 s so a stall is visible in the log timeline, not only in the
+        // thread list.
+        //
+        // The bound itself is 6 s since v1.8.1, doubled from 3 s as a
+        // measured experiment: v1.7.1/v1.8.0 dropped about one write a
+        // minute at the 3 s bound, and it was never known whether those
+        // writes were lost or merely late. 6 s is still below the
+        // watchdog's 10 s stall threshold and the lamp's ~10–11 s
+        // quiet-link patience, so a truly dead write still unwedges before
+        // either fires; if the stack completes the stalled population at
+        // 3–6 s, the drops become invisible hiccups instead. The
+        // GoveeSlowWrite telemetry below (a completed write slower than
+        // SlowWriteLogMs is logged with its latency and packet kind) makes
+        // the retest a latency measurement rather than another guess.
+        private const int WriteTimeoutMs = 6000;
+        private const int SlowWriteLogMs = 1000;
         private const int WatchdogIntervalMs = 1000;
         private const int StatusLogIntervalMs = 30000;
         // Zone pacing and write pacing (v1.8.0). Zone updates run at most
@@ -111,6 +126,7 @@ namespace Service
         private long _writeErrors;
         private long _notifications;
         private volatile string _lastError;
+        private long _stateSinceMs;                 // epoch ms of the last connection-state change (see MarkStateChanged)
 
         public GoveeBleOutput(GoveeSettings settings, Action<string, string> log)
         {
@@ -145,6 +161,7 @@ namespace Service
             w.WriteBoolean("connected", IsConnected);
             w.WriteString("session", _settings.UseEncryption ? GoveeSettings.EncryptionAesRc4Psk : GoveeSettings.EncryptionNone);
             w.WriteNumber("zones", Zones);
+            w.WriteNumber("stateSince", Interlocked.Read(ref _stateSinceMs));
             w.WriteNumber("framesSent", Interlocked.Read(ref _framesSent));
             w.WriteNumber("writeErrors", Interlocked.Read(ref _writeErrors));
             w.WriteNumber("notifications", Interlocked.Read(ref _notifications));
@@ -154,6 +171,9 @@ namespace Service
 
         public void Start()
         {
+            // The output enters its (searching) state now; until the first
+            // transition the app measures the state's age from here.
+            MarkStateChanged();
             _worker = new Thread(WorkerLoop) { IsBackground = true, Name = "Govee BLE sender" };
             _worker.Start();
             _watchdogThread = new Thread(WatchdogLoop) { IsBackground = true, Name = "Govee watchdog" };
@@ -405,8 +425,13 @@ namespace Service
                 cccd.Value = new byte[] { 0x01, 0x00 };
                 // Bounded like every write (GoveeTaskWait): the same
                 // unbounded GetResult() pattern that wedged WritePacket.
+                // It shares WriteTimeoutMs and the slow-write telemetry.
+                long subscribeStart = Environment.TickCount64;
                 if (!GoveeTaskWait.Result(client.WriteValueAsync(cccd), WriteTimeoutMs, _cts.Token, "enabling Govee notifications"))
                     throw new InvalidOperationException("enabling Govee notifications returned false");
+                long subscribeMs = Environment.TickCount64 - subscribeStart;
+                if (subscribeMs > SlowWriteLogMs)
+                    _log("GoveeSlowWrite", Invariant($"latencyMs={subscribeMs} kind=subscribe"));
                 _watchdog.Record("subscribe", Environment.TickCount64);
 
                 // The encrypted session's handshake, before any control
@@ -426,6 +451,7 @@ namespace Service
                 _nextZoneTicks = 0;
                 _nextHeartbeatTicks = Environment.TickCount64 + HeartbeatIntervalMs;
                 _nextStatusLogTicks = Environment.TickCount64 + StatusLogIntervalMs;
+                MarkStateChanged();
                 _log("GoveeConnected", _settings.UseEncryption
                     ? Invariant($"{name} ({address}) segments={_settings.SegmentCount} brightness={_settings.Brightness} session={GoveeSettings.EncryptionAesRc4Psk}")
                     : Invariant($"{name} ({address}) segments={_settings.SegmentCount} brightness={_settings.Brightness} marker={markerLabel}"));
@@ -469,7 +495,7 @@ namespace Service
             {
                 var echoes = new HashSet<string>();
 
-                WritePacket(GoveeCrypto.BuildHandshakeRequest(GoveeCrypto.StepRequestSessionKey));
+                WritePacket(GoveeCrypto.BuildHandshakeRequest(GoveeCrypto.StepRequestSessionKey), "handshake");
                 byte[] sessionKey = null;
                 long deadline = Environment.TickCount64 + HandshakeTimeoutMs;
                 while (sessionKey == null)
@@ -484,7 +510,7 @@ namespace Service
 
                 var confirm = GoveeCrypto.BuildHandshakeRequest(GoveeCrypto.StepConfirm);
                 echoes.Add(ToHex(confirm));
-                WritePacket(confirm);
+                WritePacket(confirm, "handshake");
                 long ackDeadline = Environment.TickCount64 + HandshakeConfirmTimeoutMs;
                 while (Environment.TickCount64 < ackDeadline)
                 {
@@ -735,6 +761,7 @@ namespace Service
                 bool current = ReferenceEquals(sender, Volatile.Read(ref _client));
                 _log("GoveeLink", Invariant($"state={(e.IsConnected ? "connected" : "disconnected")} address={e.RemoteAddress} result={e.Result}{(current ? "" : " (stale client, ignored)")}"));
                 if (e.IsConnected || !current) return;
+                MarkStateChanged();
                 _lastError = "Bluetooth connection lost";
                 _dropReason = "Bluetooth connection lost";
                 _wake.Set();
@@ -751,12 +778,29 @@ namespace Service
         private void WriteSessionFrame(byte[] plain)
         {
             var cipher = Volatile.Read(ref _cipher);
-            WritePacket(cipher != null ? cipher.Encrypt(plain) : plain);
+            WritePacket(cipher != null ? cipher.Encrypt(plain) : plain, PacketKind(plain));
+        }
+
+        // What a plaintext frame is, for the slow-write log — classified
+        // from the frame layouts in GoveeProtocol, before encryption.
+        private static string PacketKind(byte[] plain)
+        {
+            if (plain.Length >= 2 && plain[0] == 0xAA) return "heartbeat";
+            if (plain.Length >= 2 && plain[0] == 0x33)
+            {
+                switch (plain[1])
+                {
+                    case 0x01: return "power";
+                    case 0x04: return "brightness";
+                    case 0x05: return "colour";
+                }
+            }
+            return "other";
         }
 
         // One raw GATT write, exactly as given (handshake requests, and the
         // plaintext session's frames via WriteSessionFrame).
-        private void WritePacket(byte[] packet)
+        private void WritePacket(byte[] packet, string kind = "other")
         {
             var client = Volatile.Read(ref _client) ?? throw new ObjectDisposedException("govee client");
             var write = _write ?? throw new ObjectDisposedException("govee characteristic");
@@ -784,6 +828,7 @@ namespace Service
             // exception routes through the worker's Drop/reconnect, the
             // abandoned task belongs to a client being torn down anyway,
             // and the watchdog backstops anything this still misses.
+            long writeStart = Environment.TickCount64;
             try
             {
                 if (!GoveeTaskWait.Result(client.WriteValueAsync(write), WriteTimeoutMs, _cts.Token, "GATT write"))
@@ -793,8 +838,29 @@ namespace Service
             {
                 _lastWriteTicks = Environment.TickCount64;
             }
+            // Slow-write telemetry (v1.8.1): a write that completes but
+            // took over a second is the stack struggling — the population
+            // the old 3 s bound used to declare dead at ~1/minute. Logging
+            // the completion latency (and the packet kind) turns the
+            // timeout question into a measurement: completions landing at
+            // 3–6 s prove those writes were late, not lost.
+            long writeMs = Environment.TickCount64 - writeStart;
+            if (writeMs > SlowWriteLogMs)
+                _log("GoveeSlowWrite", Invariant($"latencyMs={writeMs} kind={kind}"));
             _watchdog.Record("write", Environment.TickCount64);
         }
+
+        // The status' stateSince: when the output last changed connection
+        // state (output start, session established, session lost). The app
+        // measures the current state's age from it and shows a fresh outage
+        // as a reconnect in flight, escalating to an error only once the
+        // outage persists — the self-healing stall/reconnect blips
+        // otherwise present as constant errors while the system works.
+        // Deliberately NOT refreshed by ScheduleReconnect: a retry while
+        // already disconnected is not a state change, and refreshing it
+        // would keep a real outage inside the grace window forever.
+        private void MarkStateChanged() =>
+            Interlocked.Exchange(ref _stateSinceMs, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
 
         private void Drop(string reason)
         {
@@ -803,6 +869,7 @@ namespace Service
             // teardowns from interleaving.
             lock (_teardownLock)
             {
+                MarkStateChanged();
                 _dropReason = null;
                 CloseClient();
                 ScheduleReconnect(reason);
