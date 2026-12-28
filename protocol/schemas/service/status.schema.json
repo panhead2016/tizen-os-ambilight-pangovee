@@ -12,6 +12,7 @@
     "captureSettings": { "$ref": "#/$defs/CaptureSettingsStatus" },
     "esp32": { "$ref": "#/$defs/Esp32OutputStatus" },
     "hyperhdr": { "$ref": "#/$defs/HyperHdrOutputStatus" },
+    "govee": { "$ref": "#/$defs/GoveeOutputStatus", "description": "Missing from services without the Govee BLE output." },
     "outputs": { "$ref": "#/$defs/OutputsStatus" },
     "configWarnings": {
       "type": "array",
@@ -227,6 +228,27 @@
       "title": "HyperHdrOutputStatus",
       "description": "TCP output to HyperHDR.",
       "oneOf": [{ "$ref": "#/$defs/OutputDisabled" }, { "$ref": "#/$defs/HyperHdrOutputEnabled" }]
+    },
+    "GoveeOutputEnabled": {
+      "title": "GoveeOutputEnabled",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["enabled", "target", "deviceName", "deviceAddress", "connected", "framesSent", "writeErrors", "lastError"],
+      "properties": {
+        "enabled": { "const": true },
+        "target": { "type": "string", "description": "What the output looks for: the configured BLE address, or the advertised-name prefix." },
+        "deviceName": { "type": ["string", "null"], "description": "Advertised name of the lamp found by scanning; null when an address is configured or none was found yet." },
+        "deviceAddress": { "type": ["string", "null"], "description": "BLE address of the lamp; null until one is found." },
+        "connected": { "type": "boolean", "description": "The GATT connection is open and the control characteristic was resolved." },
+        "framesSent": { "type": "integer", "minimum": 0, "description": "Colour frames written since the output started. GATT writes are without response: written, not necessarily applied." },
+        "writeErrors": { "type": "integer", "minimum": 0, "description": "Failed connection attempts and writes." },
+        "lastError": { "type": ["string", "null"], "description": "Message of the last failure." }
+      }
+    },
+    "GoveeOutputStatus": {
+      "title": "GoveeOutputStatus",
+      "description": "Bluetooth LE output to a Govee TV backlight.",
+      "oneOf": [{ "$ref": "#/$defs/OutputDisabled" }, { "$ref": "#/$defs/GoveeOutputEnabled" }]
     }
   }
 }
