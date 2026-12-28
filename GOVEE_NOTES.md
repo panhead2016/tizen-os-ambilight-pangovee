@@ -1728,3 +1728,72 @@ the service), log receiver running, sweeping-colour test video —
 then read the tracking by eye, the `GoveeStatus` latency figures
 (`writes=` / `writeAvgMs=` / `writeMaxMs=`), the stall count, and
 the split-picture segment cross-check from the retest list above.
+
+## v1.10.1 serial writes (2026-12-28)
+
+The v1.10.0 retest answered both open questions, and split them:
+the writer thread works, and the in-flight budget of 4 does not.
+
+**The latency distribution, measured at last.** The writer's
+throughput exploded (one 30 s `GoveeStatus` window: 1,444 writes,
+the frames counter up 1,416 in the same window), and the new
+telemetry gave the first true per-write distribution:
+**writeAvgMs=3**, writeMaxMs=192 in the busiest window, 24/48 ms in
+later ones. Writes on this stack are FAST. The ~140 ms per-write
+figure the whole v1.10.0 design was reasoned from — arithmetic off
+v1.7.1's serial throughput — was wrong: the serial path's ~7
+writes/s was the waits stacking (waits, pacing measured from
+completion, mailbox turnaround), not the stack's completion time.
+The lag diagnosis itself still stands (v1.9.0's strip did trail,
+and the writer restructure did remove the wait-per-write), but the
+constant the restructure spent on overlap bought insurance against
+a cost that does not exist.
+
+**The wedge storm.** With 4 writes in flight the session dropped
+five times in its first ~70 s — `GATT write (colour) did not
+complete within 1500 ms` at 02:36:40, 02:36:51, 02:36:55, 02:37:31
+and 02:37:49 CST, each healed by a ~2 s reconnect — against the
+serial v1.8.x builds' ~1 wedge/min, and the session stabilised on
+its own after ~02:37:51. This is the failure the v1.10.0 notes
+pre-named for the characteristic-Value assumption: overlapped
+`WriteValueAsync` calls on the same characteristic interfere on
+this stack, and some of their tasks never complete. (The other
+predicted symptom — segments showing each other's colours — was
+not separately reported; the wedges alone convict the overlap.)
+Dalton's verdict on the test video was "still laggy", consistent
+with five freeze/reconnect cycles inside the first minute.
+
+**The remedy is the one constant the notes promised.**
+`MaxWritesInFlight` 4 → 1 in `GoveeBleOutput.cs`; the constant's
+comment and the `TryIssue` / heartbeat comments now carry the
+measured rationale instead of the falsified arithmetic. Everything
+else is v1.10.0 unchanged — writer thread, one-slot mailbox,
+re-plan per group, heartbeat-before-colour, telemetry, watchdog,
+1500 ms bound. At writeAvgMs=3 plus the 25 ms pacing floor, serial
+issue still allows ~35 writes/s, an order of magnitude above the
+zone planner's needs, so throughput stays high while no two
+writes can ever be outstanding on the characteristic at once. The
+tracker tests are untouched: they construct `GoveeWriteTracker`
+with their own budgets (2, and 4 for the oldest-first wedge
+ordering) to exercise the class, and never pinned the production
+constant.
+
+**What the retest should show.** Install v1.10.1 (restarts the
+service), log receiver running, sweeping-colour test video:
+
+1. **No early-session wedge storm**: the first minute — v1.10.0's
+   killing field — should run without a drop; over a longer watch,
+   wedges should be back to at most the serial builds' ~1/min
+   stack baseline, or below.
+2. **Tracking stays fluid**: the writer's re-plan-per-group and
+   the ~35 writes/s serial ceiling keep the plan on the wire at
+   most a few tens of ms behind the picture; `GoveeStatus` should
+   still show writeAvgMs in single digits.
+3. **The split picture** still confirms segments show their own
+   colours (with serial writes the cross-talk question is moot,
+   but the orientation check stands).
+
+Local validation before pushing: API6 check build 0 warnings /
+0 errors (warnaserror), full suite ALL TESTS PASSED, protocol
+check clean, `sync-versions --check` clean. The TV app is
+untouched.
