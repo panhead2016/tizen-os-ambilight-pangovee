@@ -242,4 +242,204 @@ namespace Service
             && Math.Abs(ag - g) <= _tolerance
             && Math.Abs(ab - b) <= _tolerance;
     }
+
+    // The paint planner (v1.14.0): the zone planner for the protocol's
+    // PAINT frames (GoveeProtocol.PaintPage — 0x15 sub-op 4, four
+    // segments' exact colours per frame, paged). It replaces the masked
+    // planner above in the writer's zone path; the masked planner stays
+    // in the tree, tested, as the documented fallback if the H6098's
+    // firmware rejects or misreads sub-op 4 (reverting is one
+    // construction site: GoveeBleOutput.BeginSession).
+    //
+    // Why paint: a masked repaint costs one frame per colour GROUP —
+    // a handful on a gradient, up to 14 on a busy frame — and under
+    // the v1.13.0 rate cap those frames spread across slots, so a full
+    // repaint took ~a second at the achieved rate and Dalton's wheel
+    // test "doesnt even change colors now": the strip showed a
+    // smeared average of where the picture had been. A paint repaint
+    // is ALWAYS PageCount frames (4 for 14 segments), whatever the
+    // picture, so a repaint's cost is fixed and small. The external
+    // evidence (theoryofchao/govee-tv-backlight-sync, findings.md,
+    // H2A41): one paint command per four segments updates the whole
+    // strip in 4 messages, and sending one colour at a time was
+    // slower.
+    //
+    // The delta discipline is the masked planner's, at PAGE level: a
+    // page is planned only when one of its segments is unknown or
+    // differs from its committed colour by more than the tolerance
+    // (the same 5 — the capture noise floor argument in GoveeZonePlanner
+    // is unchanged), and a committed page records the exact per-segment
+    // colours it carried (paint has no representative colour: every
+    // segment gets its own target, so the commit is the page's slice
+    // of the target array). Commit protocol matches: Plan() computes,
+    // the caller commits each page it issued, and an abandoned page is
+    // Uncommit()ed back to unknown so the next Plan resends it whole.
+    //
+    // Full refresh: every FullRefreshMs every page is replanned. The
+    // masked planner approximates this (its refresh groups can lose
+    // unchanged members to a replan's delta test); this planner keeps
+    // a pending-refresh bit per page instead — set for all pages when
+    // the refresh falls due, cleared per page as it commits — so a
+    // refresh genuinely repaints every page across the passes it
+    // takes, which is the repair the refresh exists for (a frame the
+    // stack accepts but the lamp drops, a poke from the Govee app).
+    //
+    // Pages partition the strip-order segment array consecutively:
+    // page 0 = segments 0–3, page 1 = 4–7, page 2 = 8–11, page 3 =
+    // 12–13 on the 14-segment layout — the partition PaintPage's frame
+    // layout assumes, applied to the array AFTER GoveeZoneMap has
+    // translated capture points into strip segments (the same array
+    // the masked planner consumes). The hardware split test (left
+    // red / right blue) is what verifies the partition on the lamp.
+    sealed class GoveePaintPlanner
+    {
+        public const int ColourTolerance = GoveeZonePlanner.ColourTolerance;
+        public const int FullRefreshMs = GoveeZonePlanner.FullRefreshMs;
+        public const int SegmentsPerPage = GoveeProtocol.SegmentsPerPaintPage;
+
+        private readonly int _segmentCount;
+        private readonly int _tolerance;
+        private readonly int _fullRefreshMs;
+        private readonly byte[] _lastSent;   // the colour the lamp was last told, per segment
+        private readonly bool[] _known;      // false until a segment's first committed write
+        private long _lastFullTicks = long.MinValue;
+        private ulong _refreshPending;       // one bit per page still owed by the current full refresh
+
+        public GoveePaintPlanner(int segmentCount, int tolerance, int fullRefreshMs)
+        {
+            if (segmentCount < 1 || segmentCount > GoveeProtocol.MaxSegmentsInColourMask)
+                throw new ArgumentOutOfRangeException(nameof(segmentCount));
+            _segmentCount = segmentCount;
+            _tolerance = tolerance;
+            _fullRefreshMs = fullRefreshMs;
+            _lastSent = new byte[segmentCount * 3];
+            _known = new bool[segmentCount];
+        }
+
+        public int SegmentCount => _segmentCount;
+
+        public int PageCount => (_segmentCount + SegmentsPerPage - 1) / SegmentsPerPage;
+
+        // The segment bitmask a page paints — the rollback descriptor
+        // the writer records for a paint write (see GoveeBleOutput's
+        // TryIssue): Uncommit of exactly these bits resends the page.
+        public ulong PageMask(int page)
+        {
+            if (page < 0 || page >= PageCount) throw new ArgumentOutOfRangeException(nameof(page));
+            int first = page * SegmentsPerPage;
+            int count = Math.Min(SegmentsPerPage, _segmentCount - first);
+            ulong mask = 0;
+            for (int i = 0; i < count; i++) mask |= 1UL << (first + i);
+            return mask;
+        }
+
+        // Forget everything sent: the next Plan repaints every page.
+        // Called on every (re)connect — a new session starts from an
+        // unknown strip state (the planner is per-session; Reset is
+        // the contract parity point with GoveeZonePlanner).
+        public void Reset()
+        {
+            Array.Clear(_known, 0, _known.Length);
+            _refreshPending = 0;
+            _lastFullTicks = long.MinValue;
+        }
+
+        // The paint pages to write for these per-segment target colours
+        // (segment order, 3 bytes each), in page order. Each entry is a
+        // page index and that page's slice of the target array (its
+        // segments' exact colours — SegmentsPerPage × 3 bytes, fewer
+        // on the last page). Empty when nothing changed and no full
+        // refresh is owed.
+        public (int Page, byte[] Rgb)[] Plan(byte[] targetRgb, long nowTicks)
+        {
+            if (targetRgb == null || targetRgb.Length != _segmentCount * 3)
+                throw new ArgumentException($"expected {_segmentCount * 3} target bytes", nameof(targetRgb));
+            if (_lastFullTicks == long.MinValue || nowTicks - _lastFullTicks >= _fullRefreshMs)
+            {
+                _lastFullTicks = nowTicks;
+                _refreshPending = (1UL << PageCount) - 1UL;   // PageCount ≤ 14 (56 segments max)
+            }
+            var pages = new List<(int Page, byte[] Rgb)>();
+            for (int p = 0; p < PageCount; p++)
+            {
+                bool owed = (_refreshPending & (1UL << p)) != 0;
+                if (!owed && !PageDiffers(p, targetRgb)) continue;
+                int first = p * SegmentsPerPage;
+                int count = Math.Min(SegmentsPerPage, _segmentCount - first);
+                var rgb = new byte[count * 3];
+                Array.Copy(targetRgb, first * 3, rgb, 0, rgb.Length);
+                pages.Add((p, rgb));
+            }
+            return pages.ToArray();
+        }
+
+        // Record that a paint frame for this page was handed to the
+        // stack carrying exactly these segment colours (the page's
+        // slice of the target array, as Plan returned it): the page's
+        // segments now show them, and the page's refresh debt is paid.
+        public void Commit(int page, byte[] rgb)
+        {
+            if (page < 0 || page >= PageCount) throw new ArgumentOutOfRangeException(nameof(page));
+            int first = page * SegmentsPerPage;
+            int count = Math.Min(SegmentsPerPage, _segmentCount - first);
+            if (rgb == null || rgb.Length != count * 3)
+                throw new ArgumentException($"expected {count * 3} target bytes for page {page}", nameof(rgb));
+            for (int i = 0; i < count; i++)
+            {
+                int s = first + i;
+                _lastSent[3 * s] = rgb[3 * i];
+                _lastSent[3 * s + 1] = rgb[3 * i + 1];
+                _lastSent[3 * s + 2] = rgb[3 * i + 2];
+                _known[s] = true;
+            }
+            _refreshPending &= ~(1UL << page);
+        }
+
+        // Record a whole-strip paint (the fallback path's frame, which
+        // tells every segment one colour) in this planner's books — the
+        // parity of GoveeZonePlanner.Commit with an all-segments mask:
+        // every segment now shows (r, g, b), and no page owes a refresh
+        // it has not been given the chance to need again.
+        public void CommitUniform(byte r, byte g, byte b)
+        {
+            for (int s = 0; s < _segmentCount; s++)
+            {
+                _lastSent[3 * s] = r;
+                _lastSent[3 * s + 1] = g;
+                _lastSent[3 * s + 2] = b;
+                _known[s] = true;
+            }
+            _refreshPending = 0;
+        }
+
+        // Roll a commit back to unknown (v1.11.0 semantics, shared with
+        // the masked planner): the write that carried these segments
+        // was abandoned, so they must be planned again. The writer
+        // passes a paint write's PageMask (the whole page resends) or,
+        // for an abandoned whole-strip paint, the all-segments mask.
+        public void Uncommit(ulong segmentMask)
+        {
+            for (int s = 0; s < _segmentCount; s++)
+            {
+                if ((segmentMask & (1UL << s)) == 0) continue;
+                _known[s] = false;
+            }
+        }
+
+        private bool PageDiffers(int page, byte[] targetRgb)
+        {
+            int first = page * SegmentsPerPage;
+            int count = Math.Min(SegmentsPerPage, _segmentCount - first);
+            for (int i = 0; i < count; i++)
+            {
+                int s = first + i;
+                if (!_known[s]) return true;
+                if (Math.Abs(_lastSent[3 * s] - targetRgb[3 * s]) > _tolerance
+                    || Math.Abs(_lastSent[3 * s + 1] - targetRgb[3 * s + 1]) > _tolerance
+                    || Math.Abs(_lastSent[3 * s + 2] - targetRgb[3 * s + 2]) > _tolerance)
+                    return true;
+            }
+            return false;
+        }
+    }
 }
