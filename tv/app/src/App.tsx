@@ -1,33 +1,25 @@
-// App shell: the rail and the one mounted screen. Owns the remote keys, the status poll
-// (once per second while the page is visible) and the controllers.
+// App shell: the rail and the one mounted screen. Owns the remote keys and the status poll
+// (once per second while the page is visible).
 
 import { useEffect, useMemo, useRef, useState } from 'preact/hooks';
 import { RAIL, Rail, type ScreenId } from './components/Rail';
-import { useControllers } from './controllers';
-import type { ServiceStatus } from '@ambilight/protocol';
 import type { Backend, ServiceLink } from './data';
 import { keyOf } from './focus';
 import { Home, type KeyHandler } from './screens/Home';
 import { Diagnostics, type Section as DiagSection } from './screens/Diagnostics';
-import { Layout } from './screens/Layout';
 import { Outputs } from './screens/Outputs';
-import { Picture } from './screens/Picture';
-import { Setup, shouldShowSetup } from './screens/Setup';
 import { TestPattern } from './screens/TestPattern';
 import type { ScreenProps } from './screens/types';
 import { problems as findProblems } from './status';
 
 const POLL_MS = 1000;
 
-/** Desktop preview only (no window.tizen): ?screen=picture|layout|outputs|diagnostics|test opens that screen
+/** Desktop preview only (no window.tizen): ?screen=outputs|diagnostics|test opens that screen
  *  (with test, &pattern=<id> picks the pattern: see PATTERNS in TestPattern.tsx). */
 const devScreen = window.tizen ? null : new URLSearchParams(location.search).get('screen');
 
 export function App({ backend }: { backend: Backend }) {
   const [link, setLink] = useState<ServiceLink>({ kind: 'checking' });
-  const linkRef = useRef(link);
-  const [prevStatus, setPrevStatus] = useState<ServiceStatus | null>(null);
-  const [tick, setTick] = useState(0);
   const [visible, setVisible] = useState(!document.hidden);
   const initial = RAIL.find((r) => r.id === devScreen)?.id ?? 'home';
   const [screen, setScreen] = useState<ScreenId>(initial);
@@ -37,19 +29,9 @@ export function App({ backend }: { backend: Backend }) {
   const keys = useRef<KeyHandler | null>(null);
   /** Where the focus goes when Home mounts again (after the test pattern). */
   const [diagSection, setDiagSection] = useState<DiagSection | null>(null);
-  /** First-run wizard: decided once, from the first status the service sends. */
-  const [setupOpen, setSetupOpen] = useState<boolean | null>(null);
-  useEffect(() => {
-    if (setupOpen === null && link.kind === 'up') setSetupOpen(shouldShowSetup(link.status));
-  }, [link]);
 
   // ---------------------------------------------------------------- status poll
-  useEffect(() => backend.service.subscribe((l) => {
-    const old = linkRef.current;
-    linkRef.current = l;
-    setPrevStatus(old.kind === 'up' ? old.status : null);
-    setLink(l);
-  }), [backend]);
+  useEffect(() => backend.service.subscribe((l) => setLink(l)), [backend]);
 
   useEffect(() => {
     const onVis = () => setVisible(!document.hidden);
@@ -59,18 +41,13 @@ export function App({ backend }: { backend: Backend }) {
 
   useEffect(() => {
     if (!visible || testPattern) return;
-    const poll = () => {
-      backend.service.requestStatus();
-      setTick((t) => t + 1);
-    };
+    const poll = () => backend.service.requestStatus();
     poll();
     const id = setInterval(poll, POLL_MS);
     return () => clearInterval(id);
   }, [visible, testPattern, backend]);
 
-  const hosts = link.kind === 'up' && link.status.esp32.enabled ? link.status.esp32.hosts : link.kind === 'up' ? [] : null;
-  const { controllers, actions } = useControllers(backend, hosts, visible && !testPattern, tick);
-  const problems = useMemo(() => findProblems(link, controllers), [link, controllers]);
+  const problems = useMemo(() => findProblems(link), [link]);
 
   // ---------------------------------------------------------------- remote
   const exit = () => backend.platform.exit();
@@ -135,30 +112,14 @@ export function App({ backend }: { backend: Backend }) {
   if (testPattern) return <TestPattern bindKeys={bindKeys} />;
 
   const screenProps: ScreenProps = {
-    backend, link, controllers, actions, problems, active: zone === 'content', bindKeys, open,
+    backend, link, problems, active: zone === 'content', bindKeys, open,
   };
-  if (setupOpen) return <Setup {...screenProps} onClose={() => setSetupOpen(false)} />;
 
   return (
     <div class="shell">
       <Rail current={screen} focused={zone === 'rail' ? railIndex : -1} problems={problems.length} version={backend.platform.appVersion()} />
       {screen === 'home' ? (
-        <Home
-          backend={backend}
-          link={link}
-          prev={prevStatus}
-          controllers={controllers}
-          actions={actions}
-          problems={problems}
-          model={backend.platform.modelName()}
-          active={zone === 'content'}
-          bindKeys={bindKeys}
-          onControllers={() => open('outputs')}
-        />
-      ) : screen === 'picture' ? (
-        <Picture {...screenProps} />
-      ) : screen === 'layout' ? (
-        <Layout {...screenProps} />
+        <Home {...screenProps} model={backend.platform.modelName()} onOutputs={() => open('outputs')} />
       ) : screen === 'outputs' ? (
         <Outputs {...screenProps} />
       ) : (
