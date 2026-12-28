@@ -3017,3 +3017,153 @@ Artifact `tv-package` (default), `ambilight-tv-v1.14.2.wgt`,
 — verified against the artifact's SHA256SUMS-tv.txt and saved
 to the goal's `files/` folder. Next step is Dalton's: install
 v1.14.2 (own certificate) and run the retest protocol above.
+
+## v1.15.0 — the Govee panel, and Govee-only (2026-12-28)
+
+Dalton: "make the app more featured around Govee as a whole" —
+and, in the same breath, "You can remove everything about the
+other crap, I'm only ever gonna use govee." So this release
+does both: the Govee card becomes a real control panel, and
+the ESP32 and HyperHDR outputs are removed entirely. The app
+is Govee-only now.
+
+### The settings bridge (foundation)
+
+No new channel was invented: the panel rides the existing
+set-outputs command and the saved settings file, exactly like
+the old outputs did.
+
+- `set-outputs` now takes an optional `govee` section — the
+  six panel keys only: `enabled`, `brightness` (int 0..100),
+  `satBoost` (1.0..3.0), `subtitleFilter`, `zoneStart`
+  (0..13), `zoneFlip`. A payload without the section leaves
+  the panel alone. Identity settings (namePrefix, address,
+  segmentCount, encryption) are NOT panel keys: they stay
+  package-only, and a payload naming one is rejected.
+- Precedence, as before: saved file > baked
+  `res/ambilight.json`. The saved file is written only once a
+  panel value has actually been set from the TV
+  (`GoveePanelSaved`): an install that never touches the
+  panel keeps following the package defaults, including
+  after a package update. Pre-1.15.0 saved files (with
+  `esp32`/`hyperhdr` sections) still load — those sections
+  are accepted and ignored.
+- The service status `outputs` section now reports
+  `{source, govee:{the six panel keys}}` — that is what the
+  UI renders and what every panel send is built from, so the
+  panel can never drift from what the service holds.
+- Modes ride a second command, `set-govee`
+  (`{mode: ambilight|manual|calibration, color?}`), the
+  `rediscover` pattern: a small strict payload, applied at
+  once, reported back in the status (`govee.mode`,
+  `govee.manualColor`). Modes are runtime-only on purpose —
+  a service restart always comes back following the picture.
+
+### Per-control live-apply truth
+
+- **Saturation slider** (1.0 = true off … 3.0, step 0.1,
+  default 1.4): LIVE. The output swaps its settings snapshot;
+  the next published frame uses the new factor. No reconnect.
+- **Brightness slider** (0–100, step 5): LIVE, and it owns
+  brightness now — the driver no longer forces 100 at
+  connect; the connect frame and every later change use the
+  panel value. A live change is sent to the lamp as a
+  one-shot brightness frame on the writer queue.
+- **Subtitle filter toggle**: LIVE (same snapshot swap).
+- **On/off switch**: the switch stops the output — session
+  closed, writer stopped — and starting it builds a fresh
+  output. A few seconds of reconnect, like any output start.
+- **Zone setup** (`zoneStart` stepper 0..13 with the
+  side/corner name from the live capture geometry, and the
+  `zoneFlip` "mirrored strip" switch): RECONNECTS. The zone
+  map is baked into the session at connect, so a zone change
+  restarts the output; the panel says so under the controls.
+- **Calibration pattern** ("Zone check"): top #FF0000,
+  right #00FF00, bottom #0000FF, left #FFBF00, 2 s per step,
+  looping, everything else black. Built in capture-walk
+  space and converted through the production zone map, so
+  what lights on the wall is exactly what the current
+  zoneStart/zoneFlip produce — the first true split-test of
+  the mapping. Picking "Follow the picture" hands control
+  straight back to the feed.
+- **Manual colour mode** ("Static colour"): the six kit
+  swatches plus a custom colour input. Picked colours are
+  published EXACTLY — the subtitle filter and the saturation
+  boost are bypassed, so a warm white stays the warm white
+  that was picked. Zones mode paints all segments the one
+  colour; whole-strip mode sends the strip colour frame.
+
+### The removal record — what was kept and why
+
+Removed: the ESP32 output driver and its status section, the
+HyperHDR output/protocol/feed and its status section, the
+full-frame picture pipeline they fed (EdgeImage, the
+FlatBuffers dependency), the UI's controller polling
+(controllers.ts), the Setup wizard, the Layout and Picture
+screens, the HyperHDR card and every ESP32/HyperHDR control,
+and the baked `esp32`/`hyperhdr` config sections. The rail
+is Home / Govee / Diagnostics; Diagnostics keeps its capture
+sections and reports the Govee output only. The capture
+sources now run with no picture sink (they never needed one
+for Govee).
+
+KEPT, deliberately: `Discovery.cs` and the event-log POST.
+The service's event log rides on the ESP32 discovery
+broadcast (UDP 9003, magic `AMBILIGHT_DISCOVER`): the hosts
+that answer it — Dalton's Mac log receiver — get the log
+POSTed to port 9000. That feed is the standing debugging
+lifeline for this whole project ("pull it whenever needed"),
+so discovery stays, functionally unchanged: it broadcasts
+the magic and collects hosts, and the log is POSTed to
+whatever answers. What is gone is only the ESP32 *light*
+output — the frame sending and status polling that treated
+those hosts as lamps. (Dalton: the stock "LED controller"
+output in the old Outputs screen should stay off — after
+this release there is no such output at all, so nothing to
+switch.)
+
+### Tests
+
+- New `GoveePanelTests`: set-govee parse/reject cases,
+  calibration geometry at H=4/V=3 (the four steps are
+  disjoint, cover all 14 walk positions, and convert through
+  the default zone map to exactly the top-mapped segments),
+  the SameLiveAs truth table, and the status outputs.govee
+  shape.
+- The config/command/status suites were rewritten Govee-only:
+  panel persistence round-trip, precedence of saved values
+  over baked ones, pre-1.15.0 saved-file compatibility,
+  corrupt/invalid saved fallback, bounds rejection, and
+  set-govee dispatch. Full suite: ALL TESTS PASSED.
+- Protocol: `protocol:check` (34 fixtures), type-check, and
+  73/73 package tests pass. API6 check build clean (0
+  warnings, 0 errors). App `tsc --noEmit && vite build`
+  clean.
+
+### Retest protocol (Dalton)
+
+1. Install v1.15.0 **signed with your own certificate**
+   (Jelly2Sams-signed installs are removed by the TV within
+   minutes; own-certificate installs stay).
+2. Govee screen: drag Saturation — the picture's colour
+   richness should change within a frame or two, no
+   reconnect. Same for Brightness and the Subtitle filter.
+3. Zone check: run it and watch the wall — top red, right
+   green, bottom blue, left amber, in that order. If a side
+   is wrong, change "First segment" / "Mirrored strip" on
+   the same screen (the lamp reconnects for a few seconds)
+   and run the check again. This is the split-test the zone
+   mapping never had.
+4. Static colour: pick Warm white — the strip should hold
+   exactly that colour, steady, until you pick "Follow the
+   picture" again.
+5. Switch the output off on Home or the Govee screen: the
+   strip goes dark and stays dark; switch on: it reconnects
+   and follows the picture.
+6. The standing gates still apply: sessions 2 and 3 stay
+   fast, and the movie-length hold is the last checklist
+   item.
+
+### Ship record
+
+(filled in after the build)
