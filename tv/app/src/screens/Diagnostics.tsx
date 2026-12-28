@@ -14,7 +14,7 @@ import { useEffect, useMemo, useRef, useState } from 'preact/hooks';
 import type { Controller } from '../controllers';
 import type { ServiceLink } from '../data';
 import { qrEncode } from '../qr';
-import { allReadsFail, controllerRow, controllerTitle, fps, hyperHdrRow, live, noPicture, noPictureText, software, softwareName, stalled, videoPlane } from '../status';
+import { allReadsFail, controllerRow, controllerTitle, fps, goveeRow, hyperHdrRow, live, noPicture, noPictureText, software, softwareName, stalled, videoPlane } from '../status';
 import { Footer } from '../components/Footer';
 import type { ScreenProps } from './types';
 import './diagnostics.css';
@@ -415,6 +415,8 @@ function Outputs({ link, controllers, prev }: { link: ServiceLink; controllers: 
   const listed = !esp?.enabled ? [] : controllers.filter((x) => x.present === esp.hosts.length > 0);
   const hh = status?.hyperhdr;
   const hrow = hyperHdrRow(link);
+  const gov = status?.govee;
+  const grow = goveeRow(link);
 
   return (
     <StatusList label="Outputs">
@@ -452,6 +454,18 @@ function Outputs({ link, controllers, prev }: { link: ServiceLink; controllers: 
             ['Connection', hh.connected ? 'open' : 'closed'],
             ['Replies', String(hh.replies)],
             ...(hh.lastError ? [['Last error', <span class="diag-bad diag-wrap">{hh.lastError}</span>] as Fact] : []),
+          ]} />
+        )}
+      </div>
+      <div class="diag-output">
+        <StatusLine tone={grow.tone} title={grow.title} detail={grow.detail} value={grow.value} />
+        {gov?.enabled && (
+          <Facts rows={[
+            ['Session', gov.session === 'aes_rc4_psk' ? 'aes_rc4_psk · encrypted' : 'none · plaintext'],
+            ['Device', `${gov.deviceName ?? '—'} · ${gov.deviceAddress ?? '—'}`],
+            ['Frames sent', `${gov.framesSent} · ${gov.writeErrors} failed`],
+            ['Notifications', String(gov.notifications)],
+            ...(gov.lastError ? [['Last error', <span class="diag-bad diag-wrap">{gov.lastError}</span>] as Fact] : []),
           ]} />
         )}
       </div>
