@@ -418,3 +418,33 @@ Custom WGT/TPK) — no limit is documented in the sources found; route 3's
    family static-colour frame as-is (UNVERIFIED item 1) — the next step is
    capturing what the reference implementation sends to a real Backlight 3
    family device and diffing, not guessing new bytes.
+
+## Packaging run (2026-12-27)
+
+- **Repo:** https://github.com/panhead2016/tizen-os-ambilight-pangovee
+  (public fork of exzos28/tizen-os-ambilight, created by Dalton after the
+  connector token was denied fork creation — see the build-pass notes).
+- **Push: complete.** All 15 changed files committed to `main` via the
+  GitHub connector (one commit per file). Final commit:
+  `858708e175f43f4c9348fb9a634e348549f8a46c` ("Add GOVEE_NOTES.md").
+  Byte-exact verification passed for `tv/service/GoveeBleOutput.cs`,
+  `tv/service/res/ambilight.json`, and `package.json`.
+- **CI run: BLOCKED — never started.** No Actions runs exist for any of
+  the 15 commits (checked twice via
+  `GET /repos/panhead2016/tizen-os-ambilight-pangovee/actions/runs`,
+  including a delayed re-check). The connector token has no Actions
+  permission at all: reading the repo's Actions permissions returns
+  `403 "Resource not accessible by personal access token"`, so the run
+  state can neither be read nor changed through the API.
+- **Most likely cause (UNVERIFIED — cannot be confirmed via this token):**
+  GitHub disables Actions on forks until the owner enables them in the
+  repo's Actions tab ("I understand my workflows, go ahead and enable
+  them"). Zero runs across 15 push commits is consistent with that.
+- **To unblock (Dalton, in the GitHub UI):** open the fork's Actions tab
+  and enable workflows. Enabling does not retroactively run past pushes —
+  one new commit (or a manual workflow run, if offered) is needed to
+  trigger `build.yml`, which calls the tv-package workflow. After that,
+  this section can be completed with the run URL/conclusion and the
+  `.wgt` artifact filename/size.
+- **Deviation:** the `.wgt` was not produced or downloaded; everything
+  downstream of the CI run is still pending the step above.
