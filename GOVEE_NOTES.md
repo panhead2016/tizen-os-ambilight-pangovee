@@ -1999,3 +1999,19 @@ ordinary watch:
 4. **The long watch is the real gate** (Dalton's "perfect" bar): a
    movie-length session with the strip tracking throughout and a log
    whose only blemishes are isolated `GoveeWriteAbandoned` lines.
+
+Shipped: pushed as ten commits ending at `3f28089a` (package.json
+"release: v1.11.0" at `a527c752`); `GoveeBleOutput.cs` (74,419
+bytes), `GoveeWriter.cs`, `GoveeZones.cs`, `GoveeWriterTests.cs` and
+this file verified byte-exact on read-back. Build run
+https://github.com/panhead2016/tizen-os-ambilight-pangovee/actions/runs/52261417311
+— conclusion **success**. Default `tv-package` artifact:
+`ambilight-tv-v1.11.0.wgt`, 298,438 bytes, SHA-256
+`97841942fe9575ce3b565ae16b03ae4db28ad22df2f021a448e86f92d503d731`
+(matched the artifact's own SHA256SUMS-tv.txt), saved to the goal's
+`files/` folder. Next step is Dalton's: install v1.11.0 (restarts
+the service), log receiver running, sweeping-colour test video —
+then read the log for `GoveeWriteAbandoned` lines WITHOUT
+`GoveeDisconnected` lines, the `abandons=`/`writes=` ratio on the
+`GoveeStatus` lines, and the strip never freezing; the gate after
+that is the movie-length watch.
