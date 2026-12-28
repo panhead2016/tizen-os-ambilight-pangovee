@@ -9,7 +9,11 @@ using System.Threading.Tasks;
 
 namespace Service
 {
-    // Finds ESP32 controllers (and tools/server.py) by UDP broadcast, in the background.
+    // Finds event-log hosts (tools/server.py — Dalton's Mac log receiver) by UDP
+    // broadcast, in the background. Until v1.15.0 the same hosts also received the
+    // ESP32 light output's frames; that output is removed, and discovery remains
+    // because the service's event log rides on it (App.SendLog): it is the standing
+    // debugging feed, kept deliberately (see GOVEE_NOTES.md, v1.15.0).
     //
     // Capture does not wait for it: Hosts is simply empty until someone answers. While no
     // host is known it probes back to back for the first DiscoveryMaxRetries attempts, then
