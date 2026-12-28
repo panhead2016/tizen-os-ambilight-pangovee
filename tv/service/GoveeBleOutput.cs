@@ -53,6 +53,14 @@ namespace Service
     // the send path — its in-between stream flooded this lamp into
     // smeared, dim mud while settled colours displayed perfectly. See
     // GOVEE_NOTES.md.
+    //
+    // Colour treatment (v1.14.2, GoveeColour.cs): each frame is treated
+    // once, on the worker, before planning — the subtitle filter holds
+    // the bottom capture samples through subtitle flashes, and the
+    // saturation finish (ported from theoryofchao's Picture.finish())
+    // pushes colours away from grey and lifts dark ones. Both act on
+    // the plan INPUT at capture rate; the send path's timing, the
+    // planners and the cap are untouched.
     sealed class GoveeBleOutput : IDisposable
     {
         private const int ConnectTimeoutMs = 10000;
@@ -248,6 +256,9 @@ namespace Service
         private readonly CancellationTokenSource _cts = new CancellationTokenSource();
         private readonly GoveeWatchdog _watchdog = new GoveeWatchdog();
         private readonly GoveeStateMailbox _desired = new GoveeStateMailbox();
+        // The subtitle filter (v1.14.2): worker-owned like the rest of
+        // the publish path (PublishDesired is its only caller).
+        private readonly GoveeSubtitleFilter _subtitleFilter = new GoveeSubtitleFilter();
         private readonly GoveeWriteStats _writeStats = new GoveeWriteStats();
         private readonly object _teardownLock = new object();
         private readonly bool _zonesEnabled;
@@ -511,29 +522,48 @@ namespace Service
         // fallback's resend-per-publish behaviour.
         private void PublishDesired(EdgeFrame frame)
         {
-            if (_zonesEnabled && frame.Rgb.Length == GoveeZoneMap.LayoutSegments * 3)
+            // Colour treatment (v1.14.2, GoveeColour.cs) works on a
+            // private copy of the frame: the frame itself may be
+            // shared with the other outputs, and the treatment is
+            // this output's alone. The subtitle filter runs first,
+            // on raw picture values (its thresholds are calibrated
+            // on them; the boost would move them); the saturation
+            // finish is applied per colour below, on whichever
+            // colours the planning path consumes — so zones and the
+            // whole-strip fallback are treated identically, and the
+            // session-start reset (which averages the published
+            // targets) inherits the treated colours.
+            var rgb = (byte[])frame.Rgb.Clone();
+            if (_settings.SubtitleFilter)
+                _subtitleFilter.Apply(rgb, frame.H, frame.V, Environment.TickCount64);
+
+            if (_zonesEnabled && rgb.Length == GoveeZoneMap.LayoutSegments * 3)
             {
                 var map = _zoneMap ??= GoveeZoneMap.BuildMap(
                     _settings.SegmentCount, frame.H, frame.V, _settings.ZoneStart, _settings.ZoneFlip);
                 if (map != null)
                 {
-                    _desired.Publish(GoveeDesiredState.ForSegments(GoveeZoneMap.SegmentColours(frame.Rgb, map)));
+                    var colours = GoveeZoneMap.SegmentColours(rgb, map);
+                    GoveeColourFinish.ApplyToAll(colours, _settings.SatBoost);
+                    _desired.Publish(GoveeDesiredState.ForSegments(colours));
                     _writerWake.Set();
                     return;
                 }
             }
 
             long r = 0, g = 0, b = 0;
-            int samples = frame.Rgb.Length / 3;
+            int samples = rgb.Length / 3;
             if (samples == 0) return;
-            for (int i = 0; i < frame.Rgb.Length; i += 3)
+            for (int i = 0; i < rgb.Length; i += 3)
             {
-                r += frame.Rgb[i];
-                g += frame.Rgb[i + 1];
-                b += frame.Rgb[i + 2];
+                r += rgb[i];
+                g += rgb[i + 1];
+                b += rgb[i + 2];
             }
+            var average = new[] { (byte)(r / samples), (byte)(g / samples), (byte)(b / samples) };
+            GoveeColourFinish.Apply(average, 0, _settings.SatBoost);
             _desired.Publish(GoveeDesiredState.ForStrip(
-                (byte)(r / samples), (byte)(g / samples), (byte)(b / samples),
+                average[0], average[1], average[2],
                 Interlocked.Increment(ref _publishGeneration)));
             _writerWake.Set();
         }
