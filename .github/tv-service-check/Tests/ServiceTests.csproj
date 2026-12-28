@@ -27,6 +27,7 @@
     <Compile Include="../../../tv/service/HyperHdrOutput.cs" />
     <Compile Include="../../../tv/service/OutputConfig.cs" />
     <Compile Include="../../../tv/service/GoveeProtocol.cs" />
+    <Compile Include="../../../tv/service/GoveeCrypto.cs" />
     <Compile Include="../../../tv/service/CaptureSettings.cs" />
     <Compile Include="../../../tv/service/SettingsFile.cs" />
     <Compile Include="../../../tv/service/ServiceStatus.cs" />
@@ -40,6 +41,7 @@
     <Compile Include="../../../tv/service/CrashGuard.cs" />
     <Compile Include="../../../tv/service/PictureFrame.cs" />
     <Compile Include="../../../tv/service/HyperHdrFeed.cs" />
+    <Compile Include="GoveeCryptoTests.cs" />
     <Compile Include="VideoPlaneTests.cs" />
     <Compile Include="ParallelCaptureTests.cs" />
     <Compile Include="ScreenCaptureTests.cs" />
