@@ -1336,3 +1336,61 @@ log answers both questions: the "did not complete" drop count at the
 6 s bound (vs. v1.8.0's ~1/minute) with any `GoveeSlowWrite` latencies
 beside it, and a Home screen that says Reconnecting through a blip
 instead of Error.
+
+## v1.8.2 write timeout reversal (2026-12-28)
+
+The v1.8.1 experiment got its answer, and the hypothesis was wrong.
+
+**The evidence.** v1.8.1 on the TV (log 2026-12-28): session connected
+02:00:21; **zero `GoveeSlowWrite` events in the whole session** — no
+write ever completed in the 1–6 s window the telemetry watches — and
+at 02:02:30 a write failed to complete within the full 6000 ms and the
+session dropped/reconnected. Combined with v1.8.0's stalls at the 3 s
+bound, the conclusion is clean: **on this stack a write completes in
+milliseconds or never. There is no late-completion population.** The
+"merely late" theory the 6 s bound was built to test is falsified by
+its own telemetry.
+
+**Why 6 s was worse than 3 s.** The bound's only effect on a doomed
+write is how long the worker sits blocked before the Drop. At 6 s the
+worker froze for the full six seconds while no colour frames flowed —
+Dalton's verdict was "terrible lag", visibly worse than v1.8.0's 3 s
+freezes. Patience bought nothing and cost freeze time.
+
+**The change** (`GoveeBleOutput.cs`, the whole service change):
+`WriteTimeoutMs` 6000 → **1500**. The rationale, recorded at the
+constant: healthy writes complete in milliseconds — across two
+builds' worth of stalls the 1000 ms slow-write threshold has still
+never logged a completion — so 1500 ms sits far above any observed
+healthy completion and false positives are not a realistic risk;
+and it halves v1.8.0's freeze (3 s → 1.5 s) and quarters v1.8.1's.
+Scope is exactly the two bounded packet writes the constant has
+always covered — `WritePacket` and the CCCD subscribe write in
+`Connect()`; the handshake waits (6 s fatal / 1 s non-fatal) keep
+their values, and the watchdog (10 s) and reconnect path are
+unchanged. The `GoveeSlowWrite` telemetry stays exactly as it was
+(1000 ms threshold); with a 1500 ms bound it now also catches any
+1–1.5 s completion if one ever exists.
+
+**The diagnostic that rides along.** The timeout Drop reason never
+said WHICH packet died. Now it does: `WritePacket` already classifies
+every packet for the slow-write telemetry (`PacketKind` — colour /
+heartbeat / power / brightness, handshake passed explicitly), and
+that kind is now in the timeout's operation name too, so a stall
+logs as e.g. `GoveeDisconnected: … GATT write (heartbeat) did not
+complete within 1500 ms …` — same line shape as before, kind
+inserted parenthetically. The CCCD subscribe write is tagged the
+same way: `enabling Govee notifications (subscribe) did not complete
+within 1500 ms`. No behaviour changes — the next log read now tells
+us whether the ~1/minute stall hunts heartbeats, colour frames, or
+everything equally, and that distribution decides the next fix (a
+heartbeat-specific stall points at cadence/stack interaction; a
+uniform one points at the stack itself).
+
+**What the retest should show.** The drop RATE likely does not
+change — nothing in this build prevents the stall, and the evidence
+says the stall is the stack never completing a write, which a
+timeout value cannot cure. What changes is the COST per stall:
+~1.5 s frozen + ~2 s reconnect instead of 3–6 s + reconnect. Dalton
+judges it by feel (does the lag still annoy?) and the log judges it
+by the new kind tags on each `GoveeDisconnected` line.
