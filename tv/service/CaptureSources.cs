@@ -145,8 +145,7 @@ namespace Service
             }
         }
 
-        // Keeps a source running while want() is true, whatever the better ones do: the video plane
-        // for HyperHDR's full frame (#74). Checked on every tick (want must be cheap and lock-free):
+        // Keeps a source running while want() is true, whatever the better ones do. Checked on every tick (want must be cheap and lock-free):
         // the source starts at once and isn't stepped back; once want() is false the usual rules
         // apply again (it steps back after leaveAfterMs of a better one). False if there is no
         // such source in this mode.
@@ -236,8 +235,7 @@ namespace Service
 
         // The timer: starts sources whose turn has come and steps back those a better one has
         // replaced, then lets the arbiter notice stale sources and blank. Not while paused: the
-        // outputs keep what they had (HyperHDR would otherwise hold its priority with black frames
-        // while the lighting is off).
+        // outputs keep what they had.
         private void OnTick()
         {
             long now = Environment.TickCount64;
