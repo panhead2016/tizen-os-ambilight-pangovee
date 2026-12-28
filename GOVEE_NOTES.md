@@ -2015,3 +2015,179 @@ then read the log for `GoveeWriteAbandoned` lines WITHOUT
 `GoveeDisconnected` lines, the `abandons=`/`writes=` ratio on the
 `GoveeStatus` lines, and the strip never freezing; the gate after
 that is the movie-length watch.
+
+## v1.12.0 interpolation (2026-12-28)
+
+v1.11.0 killed the freezes and Dalton's retest split the verdict
+cleanly in two: "didnt look frozen at all" — and "still laggy". The
+log backs both halves. The v1.11.0 test session had **zero
+`GoveeDisconnected`** (the first all night), exactly **2
+`GoveeWriteAbandoned`** absorbed invisibly, ~30 writes/s during the
+sweep, writeAvgMs 3–4, abandons ≈ 1 per 600 writes. Nothing was
+stalling, dropping or waiting — and the strip still stepped, because
+the only colours it was ever sent were the capture's own snapshots:
+targets arrive at ~7 Hz (one per ~140 ms), and between snapshots the
+lamp held the last one, then jumped. The lag Dalton saw was the
+frame rate of the source, rendered faithfully. v1.12.0 renders the
+frames BETWEEN the snapshots.
+
+### The design: plan from working colours, not targets
+
+A new pure piece, `GoveeInterpolator` (`GoveeWriter.cs`), sits
+between the desired state and the planner in the writer:
+
+- The worker still publishes targets exactly as before (per-segment
+  colours on the 14-layout; the average + generation otherwise). A
+  taken state now **aims the session's easer** (`SetTargets`); the
+  writer plans from the easer's **working colours**.
+- On a fixed tick the working colours chase the target (below), and
+  the existing machinery does the rest unchanged: the zone planner
+  diffs/groups the working colours against its committed record
+  (tolerance 5), so a gliding segment is resent as its working
+  colour travels, grouped with neighbours gliding the same way; the
+  whole-strip fallback paints its working colour on the same
+  tolerance rule (plus an exact paint when the glide settles — see
+  below).
+- Per session, like the planner: `WriterSession` carries a zone
+  easer (segmentCount × 3 channels) built exactly when the planner
+  is, and a strip easer (3 channels) always. A fresh session's
+  easers have no target, so the first target snaps wholesale and the
+  first paint is exact — no glide in from black at connect.
+
+### The easing numbers, and why
+
+- **Fraction: close HALF the remaining gap per tick**, per channel,
+  minimum one count, never overshooting. The largest gap that glides
+  at all is the snap threshold (96, below): from 96 counts the
+  working colour is **within the planner's tolerance (5) in 5 ticks
+  and exact in 8** — the step sequence is pinned in the tests
+  (48, 24, 12, 6, 3, 1, 1, 1). Typical per-frame target movement on
+  a sweep (~20–40 counts) settles within tolerance in 3–4 ticks.
+  A quarter-step fraction — the obvious gentler choice — was
+  rejected on its tail: the same 96-count gap needs ~15 ticks to
+  reach tolerance, a ~375 ms settle that would itself read as the
+  trailing this build exists to end. Half still yields 5–8 distinct
+  in-between colours on a full gliding ramp where the old path
+  showed one step.
+- **Tick: 25 ms** — deliberately the write-pacing floor's number.
+  Stepping faster than writes can be issued would compute colours
+  the wire cannot carry; at the same rate, each tick's plan issues
+  at the pacing rate and the next tick re-plans from the newest
+  working colour. The writer's sleep honours the tick while an
+  easer is mid-glide (`WriterWaitMs`: wake for the next tick) and
+  returns to the 100 ms reap cadence once settled. The step itself
+  is clock-gated inside the drain, so passes woken by completions
+  or publishes cannot speed the glide up.
+- **Scene-cut snap: max per-channel delta > 96 within a segment.**
+  Above that, the segment's working colour jumps straight to the
+  new target at `SetTargets` time — a hard cut lands in the first
+  write that carries it, no glide. The threshold is per segment (a
+  cut changing half the frame snaps that half; the rest glides) and
+  sits well above motion: at ~7 fps, a 96-count move inside one
+  capture interval means ramping full scale in ~0.38 s, faster than
+  sweeps and pans in test content or broadcasts (a hue wheel's
+  fastest channel moves ≲30 counts per frame), so motion never
+  trips it. A cut at or under the threshold glides for at most
+  ~200 ms — and the smaller the cut, the less a glide can smear,
+  which is why the boundary is safe where it is. A retarget
+  mid-glide is judged the same way against the CURRENT working
+  colour: a new target within the threshold redirects the glide
+  from where it stands (no teleport); past it, it snaps (a cut is
+  a cut, even mid-glide).
+
+### Idle stays idle
+
+Settled is a real state, not a slower churn: when every working
+colour equals its target and the planner has nothing within
+tolerance to send, the writer issues nothing — the session falls
+back to heartbeats (0.5/s) plus the planner's 5 s full refresh,
+the same ~1 write/s quiet profile v1.11.0's static windows showed
+(~20–30 writes per 30 s status interval). Interpolation spends
+writes only while colours are actually travelling. The strip path
+keeps one refinement: when its glide settles on a colour the lamp
+holds only within tolerance, one exact paint lands, so the strip
+comes to rest showing the target itself; the zones path gets the
+same exactness from the 5 s refresh, as before.
+
+### Abandon coherence (v1.11.0 machinery, unchanged shape)
+
+An abandoned write's rollback now composes with the glide instead
+of fighting it. A zone group's descriptor still carries its mask
+(and generation −1; a strip paint carries its paint sequence
+number — that is the discriminator `HandleAbandoned` branches on).
+`Uncommit(mask)` returns the carried segments to unknown, so the
+next plan resends them — planned from the easer's CURRENT working
+colour, not the colour the abandoned write carried: by the time a
+wedge is reaped (1.5 s) the glide has long moved on, and the
+resend takes the strip to where it should be now. A strip paint's
+abandon forgets the painted colour (`StripPaintedKnown = false`),
+and the current working colour repaints next pass. One-shots,
+heartbeats, the cluster guard and the traffic watchdog are
+untouched.
+
+### Telemetry
+
+`GoveeStatus` gains **`interp=N`**: the interpolation ticks in the
+interval that actually moved a colour (drained like the write
+stats). During a sweep it should read in the hundreds per 30 s
+(up to ~1200 at the 25 ms tick, bounded by how long colours keep
+travelling); in a settled scene it reads 0 while `writes=` idles
+at the heartbeat/refresh trickle. The status JSON is unchanged.
+
+### Tests
+
+`GoveeWriterTests.cs` gains the interpolator suite (15 checks):
+fresh-easer stillness; first-target snap; the exact convergence
+sequence from the largest gliding gap (within tolerance at step 5,
+exact at step 8, settled and still afterwards); a downward glide's
+monotonicity and no-overshoot; the snap boundary (96 glides, 97
+snaps); per-segment independence (one segment snaps while its
+neighbour glides, in a single `SetTargets`); per-channel
+independence with the exact intermediate colours; mid-glide
+retarget without teleport, and mid-glide snap; the 14-segment
+easer's construction and first paint. Local validation before
+pushing: API6 check build 0 warnings / 0 errors (warnaserror);
+full test suite ALL TESTS PASSED; protocol check clean;
+sync-versions `--check` clean. The threading itself — the tick
+racing real completions and publishes on the real stack — is
+hardware-proven only, as with every writer build.
+
+### What the retest should show
+
+Install v1.12.0 (restarts the service), log receiver running, and
+play a test video with BOTH kinds of content — a sweeping/panning
+sequence and hard scene cuts:
+
+1. **Sweeps glide.** The strip moves continuously with the
+   picture — no visible stepping between the capture's snapshots,
+   no return of trailing. `GoveeStatus` during the sweep:
+   `interp=` in the hundreds per 30 s, `writes=` at the v1.11.0
+   sweep rate or a little above (each tick's groups are real
+   writes; the pacing floor still caps the wire at 40/s).
+2. **Cuts land instantly.** A hard scene change takes the strip
+   with it in one step — no smearing glide across the cut. (Cuts
+   whose per-segment change is ≤96 counts on every channel glide
+   for ≤200 ms by design; judge the big cuts.)
+3. **Nothing regressed.** `GoveeDisconnected` stays at zero;
+   `abandons=` stays ≈1 per 300–900 writes and invisible; a
+   static scene settles to `interp=0` and the ~1 write/s idle.
+4. **The long watch remains the gate** (Dalton's "perfect" bar):
+   a movie-length session, tracking throughout, gliding on motion
+   and snapping on cuts, with a log whose only blemishes are
+   isolated `GoveeWriteAbandoned` lines.
+
+Shipped: pushed as six content commits ending at `1e860902`
+(package.json "release: v1.12.0"), then this section's notes
+commit; `GoveeBleOutput.cs` (83,992 bytes), `GoveeWriter.cs`
+(22,778 bytes) and `GoveeWriterTests.cs` (16,955 bytes) verified
+byte-exact on read-back. Build run
+https://github.com/panhead2016/tizen-os-ambilight-pangovee/actions/runs/52264034429
+— conclusion **success**. Default `tv-package` artifact:
+`ambilight-tv-v1.12.0.wgt`, 299,420 bytes, SHA-256
+`6cecd35f06b5ec91e18891af2830c8da64452d178feb53060fd3ee768fda3595`
+(matched the artifact's own SHA256SUMS-tv.txt), saved to the goal's
+`files/` folder. Next step is Dalton's: install v1.12.0 (restarts
+the service), log receiver running, sweeping-colour test video
+plus a scene-cut check — then read the tracking by eye against
+the retest list above, with `interp=` and the disconnect count
+from the log behind it.
