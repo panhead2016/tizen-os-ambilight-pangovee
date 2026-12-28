@@ -22,13 +22,14 @@ namespace Service
     //     colour, heartbeat). It re-plans from the newest desired state as
     //     each write slot frees, with a bounded number of writes in flight,
     //     so planning can never be blocked by the stack — see WriterLoop.
-    //   * The watchdog (GoveeWatchdog.cs) watches for progress and forces
-    //     the teardown + reconnect if a live session makes none.
+    //   * The watchdog (GoveeWatchdog.cs) watches for lamp traffic and
+    //     forces the teardown + reconnect if a live session shows none.
     // Until v1.9.0 the worker also wrote, waiting for each write task to
-    // complete before issuing the next; per-write completion on this stack
-    // is ~140 ms, so a zone tick's writes drained serially over ~0.4–0.9 s
-    // and the strip trailed the picture by up to a tick. That wait was the
-    // lag the writer thread exists to remove. GOVEE_NOTES.md has the story.
+    // complete before issuing the next; a zone tick's writes therefore
+    // drained serially (waits, pacing from completion, mailbox
+    // turnaround) and the strip trailed the picture by up to a tick.
+    // That wait was the lag the writer thread exists to remove.
+    // GOVEE_NOTES.md has the story.
     //
     // Colour mapping: on the 14-segment layout (the H6098's, confirmed on
     // hardware 2026-12-28) the output sends per-segment zones — one masked
@@ -52,15 +53,16 @@ namespace Service
         private const int EchoFilterWindowMs = 2000;
         private const int HeartbeatIntervalMs = 2000;
         private const int MaxQueuedNotifications = 64;
-        // Liveness (v1.7.1, see GoveeWatchdog.cs): no GATT wait is unbounded —
-        // a write that has not completed by WriteTimeoutMs is a failed write
-        // (the exception routes through Drop/reconnect, the abandoned task
-        // belongs to a client being torn down anyway, and the watchdog
-        // backstops anything a single timeout misses) — and an independent
-        // watchdog thread, checked every second, tears a stalled session
-        // down loudly. While connected, a GoveeStatus line is logged every
-        // 30 s so a stall is visible in the log timeline, not only in the
-        // thread list.
+        // Liveness (v1.7.1, see GoveeWatchdog.cs): no GATT wait is unbounded.
+        // A CONNECT-TIME write that has not completed by WriteTimeoutMs is
+        // a failed write (the exception routes through Drop/reconnect, the
+        // abandoned task belongs to a client being torn down anyway); a
+        // STEADY-STATE write past the bound is abandoned in place since
+        // v1.11.0 (see the WriteTimeoutMs comment below); and an
+        // independent watchdog thread, checked every second, tears a
+        // session with no lamp traffic down loudly. While connected, a
+        // GoveeStatus line is logged every 30 s so a stall is visible in
+        // the log timeline, not only in the thread list.
         //
         // The bound was 6 s in v1.8.1, doubled from 3 s as a measured
         // experiment: v1.7.1/v1.8.0 dropped about one write a minute at
@@ -83,11 +85,37 @@ namespace Service
         //
         // Since v1.10.0 the bound does double duty: it is still the
         // blocking-wait deadline for the connect-time synchronous writes
-        // (subscribe, handshake), and it is the writer's wedge bound — a
-        // steady-state write that has been outstanding for longer than
-        // this is declared wedged and the session is torn down, exactly
-        // the failure the blocking wait used to surface, detected by the
-        // writer's reap instead of by sitting in the wait.
+        // (subscribe, handshake — a session that cannot be ESTABLISHED is
+        // still fatal there), and it is the writer's ABANDON bound for
+        // steady-state writes.
+        //
+        // v1.11.0 — the abandon. Through v1.10.1 a steady-state write
+        // outstanding past this bound was declared wedged and the
+        // SESSION was dropped for it (the writer signalled, the worker
+        // tore down, ~1.5 s frozen + ~2 s reconnect + re-handshake).
+        // A full night's logs across every build (2026-12-28) measured
+        // what the wedge actually is: per-write roulette on this stack.
+        // Drops per build — v1.7.1: 5, v1.8.0: 3, v1.8.1: 3, v1.8.2: 1,
+        // v1.9.0: 2, v1.10.0: 6, v1.10.1: 4 in 44 s — and every one is
+        // the same event, a single colour write not completing within
+        // the bound, at a rate that tracks the WRITE count (~1 per
+        // 300–900 writes) through every scheduling change: overlapped
+        // (v1.10.0), serial (v1.10.1), paced, unpaced, 1.5 s bound,
+        // 6 s bound. Writes that complete do so in ~3 ms (v1.10.0's
+        // telemetry), and the lamp keeps acking around a wedged write
+        // (ack ages stay in the tens of ms mid-session) — the lamp only
+        // drops the link when traffic STOPS entirely for ~10 s. Every
+        // reconnect of the encrypted era was self-inflicted.
+        //
+        // So a wedged steady-state write is now ABANDONED, not avenged:
+        // the writer's reap frees its slot, logs GoveeWriteAbandoned,
+        // rolls its planner commit back to unknown (the next pass
+        // resends those segments) and carries on — a wedge costs one
+        // missed frame-group. The session is judged only by the lamp:
+        // the traffic watchdog (no notification and no write completion
+        // for 10 s) and the connection-state event end it, plus the
+        // abandon cluster guard (GoveeAbandonGuard) for the queue-jam
+        // signature the watchdog would catch more slowly.
         private const int WriteTimeoutMs = 1500;
         private const int SlowWriteLogMs = 1000;
         private const int WatchdogIntervalMs = 1000;
@@ -110,12 +138,14 @@ namespace Service
         // issues ~35 writes/s, far above the zone planner's needs; the
         // speed the overlap was bought for was never needed. The budget
         // still bounds the blast radius of a wedge: at most 1 task is
-        // ever abandoned to a teardown, and the writer issues nothing
-        // more until it completes, so tasks cannot accumulate.
+        // ever outstanding, the writer issues nothing more until it
+        // completes or is abandoned, so tasks cannot accumulate — and
+        // since v1.11.0 the wedge's cost is the abandon itself (one
+        // missed frame-group), not a teardown.
         private const int MaxWritesInFlight = 1;
-        // How often the writer wakes to reap completions, check the
-        // wedge bound and notice a due heartbeat / full refresh when
-        // nothing else woke it first. Bounds the wedge-detection delay
+        // How often the writer wakes to reap completions, run the
+        // abandon reap and notice a due heartbeat / full refresh when
+        // nothing else woke it first. Bounds the abandon delay
         // to WriteTimeoutMs + ~this.
         private const int WriterReapMs = 100;
         // Zone cadence and write pacing. v1.8.0 paced zone updates to a
@@ -304,7 +334,13 @@ namespace Service
                 {
                     if (Volatile.Read(ref _client) == null) continue;
                     if (!_watchdog.Evaluate(Environment.TickCount64, out long stallMs, out string kind)) continue;
-                    string reason = Invariant($"watchdog: no Govee progress for {stallMs} ms (last progress: {kind})");
+                    // Since v1.11.0 this is the session's only traffic
+                    // judge: progress means a notification from the lamp
+                    // or a completed write (the only two things Record is
+                    // ever called for), so a trip means the lamp has gone
+                    // silent — not that one write wedged, which the
+                    // writer now abandons on its own.
+                    string reason = Invariant($"no lamp traffic for {stallMs} ms (last progress: {kind})");
                     _lastError = reason;
                     _log("GoveeWatchdog", Invariant($"{reason}; frames={Interlocked.Read(ref _framesSent)} notifications={Interlocked.Read(ref _notifications)} — forcing teardown and reconnect"));
                     Drop(reason);
@@ -338,9 +374,12 @@ namespace Service
                     string reason = _dropReason;
                     if (reason != null) { Drop(reason); continue; }
 
-                    // A steady-state write failed (faulted, returned false,
-                    // or wedged past the bound — the writer detects, the
-                    // worker tears down, like every other failure).
+                    // A steady-state write failed ACTIVELY (faulted,
+                    // returned false) or the abandon cluster guard
+                    // declared a queue jam — the writer detects, the
+                    // worker tears down. A single wedged write is not
+                    // here: since v1.11.0 the writer abandons those
+                    // itself and the session carries on.
                     string writeFailure = Volatile.Read(ref _writeFailure);
                     if (writeFailure != null) { Drop(writeFailure); continue; }
 
@@ -350,14 +389,18 @@ namespace Service
                     // carries the interval's write-latency measurement
                     // (writes completed / mean / max, drained from
                     // GoveeWriteStats): the per-write latency the serial
-                    // path never let us observe directly.
+                    // path never let us observe directly. Since v1.11.0 it
+                    // also carries the interval's ABANDONED writes — the
+                    // count that replaces the drop count as the wedge
+                    // metric, now that a wedge costs a frame-group rather
+                    // than the session.
                     long statusNow = Environment.TickCount64;
                     if (statusNow >= _nextStatusLogTicks)
                     {
                         _nextStatusLogTicks = statusNow + StatusLogIntervalMs;
                         long lastNotification = Interlocked.Read(ref _lastNotificationTicks);
-                        _writeStats.Drain(out long writeCount, out long writeAvgMs, out long writeMaxMs);
-                        _log("GoveeStatus", Invariant($"frames={Interlocked.Read(ref _framesSent)} notifications={Interlocked.Read(ref _notifications)} lastAckAgeMs={(lastNotification == 0 ? -1 : statusNow - lastNotification)} writes={writeCount} writeAvgMs={writeAvgMs} writeMaxMs={writeMaxMs} session={(_settings.UseEncryption ? GoveeSettings.EncryptionAesRc4Psk : GoveeSettings.EncryptionNone)}"));
+                        _writeStats.Drain(out long writeCount, out long writeAvgMs, out long writeMaxMs, out long abandons);
+                        _log("GoveeStatus", Invariant($"frames={Interlocked.Read(ref _framesSent)} notifications={Interlocked.Read(ref _notifications)} lastAckAgeMs={(lastNotification == 0 ? -1 : statusNow - lastNotification)} writes={writeCount} writeAvgMs={writeAvgMs} writeMaxMs={writeMaxMs} abandons={abandons} session={(_settings.UseEncryption ? GoveeSettings.EncryptionAesRc4Psk : GoveeSettings.EncryptionNone)}"));
                     }
 
                     // Every offered frame becomes the newest desired state
@@ -441,9 +484,22 @@ namespace Service
             public readonly GoveeCrypto.FrameCipher Cipher;   // null: plaintext session
             public readonly GoveeZonePlanner Planner;          // null: whole-strip output
             public readonly GoveeWriteTracker Tracker = new GoveeWriteTracker(MaxWritesInFlight);
+            // The abandon cluster guard (v1.11.0), per session like the
+            // tracker and planner: a fresh session starts with a clean
+            // run of consecutive abandons.
+            public readonly GoveeAbandonGuard AbandonGuard = new GoveeAbandonGuard();
             // Filled by Connect() BEFORE the session is published; only
             // the writer dequeues afterwards, so it needs no lock.
             public readonly Queue<(byte[] Plain, string Kind)> OneShots = new Queue<(byte[] Plain, string Kind)>();
+            // A one-shot whose write was abandoned (v1.11.0): re-issued
+            // ahead of the queue and of colour, because a lost power or
+            // brightness frame breaks the session invisibly where a lost
+            // colour frame self-corrects. A single slot suffices: with
+            // MaxWritesInFlight = 1 at most one write is outstanding, so
+            // at most one one-shot can be awaiting retry, and it is
+            // re-issued before any other one-shot can begin.
+            public byte[] RetryPlain;                          // writer-owned; null: none pending
+            public string RetryKind;                           // writer-owned
             public GoveeDesiredState Current;                  // writer-owned: newest state taken
             public long LastStripGeneration = -1;              // writer-owned
             public long NextHeartbeatTicks;                    // writer-owned
@@ -511,7 +567,7 @@ namespace Service
                 var session = Volatile.Read(ref _writerSession);
                 // Woken by: a published state, a write completion, a
                 // session change — or the reap cadence, which bounds how
-                // late the wedge check, a due heartbeat and a due full
+                // late the abandon reap, a due heartbeat and a due full
                 // refresh can be noticed when nothing else stirs.
                 WaitHandle.WaitAny(waits, session == null ? 200 : WriterReapMs);
                 if (token.IsCancellationRequested) break;
@@ -524,13 +580,14 @@ namespace Service
 
         // Issues everything currently issuable for the session, then
         // returns. The order within a pass is the session's priorities:
-        // a wedged write is declared before anything new is sent; the
-        // newest desired state is taken; a due heartbeat goes before
-        // colour (it must never queue behind a colour drain — the lamp
-        // drops a link with no write for ~10 s, and with completions at
-        // ~3 ms on average (v1.10.0's measured distribution) a heartbeat
-        // waits at most for the one in-flight write, three orders of
-        // magnitude inside that patience); the session's
+        // abandoned writes are reaped before anything new is sent (see
+        // HandleAbandoned); the newest desired state is taken; a due
+        // heartbeat goes before colour (it must never queue behind a
+        // colour drain — the lamp drops a link with no write for ~10 s,
+        // and with completions at ~3 ms on average (v1.10.0's measured
+        // distribution) a heartbeat waits at most for the one in-flight
+        // write, three orders of magnitude inside that patience); an
+        // abandoned one-shot is retried, then the session's remaining
         // one-shots precede colour; then ONE colour group is planned
         // from the newest state and issued, and the pass loops to plan
         // the next group from whatever state is newest by then. That
@@ -540,7 +597,7 @@ namespace Service
         //
         // Nothing here waits for a write to complete. When the in-flight
         // budget is exhausted the pass simply ends; the next completion
-        // (or the reap cadence, if the outstanding writes are wedged)
+        // (or the reap cadence, if the outstanding write is abandoned)
         // runs it again.
         private void WriterDrain(WriterSession session)
         {
@@ -548,10 +605,14 @@ namespace Service
             {
                 long now = Environment.TickCount64;
 
-                if (session.Tracker.TryWedge(now, WriteTimeoutMs, out _, out string wedgedKind))
+                // The reap: a write outstanding past the abandon bound
+                // is disposed of before anything new is sent (see
+                // HandleAbandoned) — freed, rolled back, logged, and
+                // the session carries on. Only a cluster of abandons
+                // ends the pass (and the session) here.
+                while (session.Tracker.TryAbandon(now, WriteTimeoutMs, out var abandoned))
                 {
-                    SignalWriteFailure(Invariant($"GATT write ({wedgedKind}) did not complete within {WriteTimeoutMs} ms"));
-                    return;
+                    if (HandleAbandoned(session, abandoned, now)) return;
                 }
 
                 var fresh = _desired.Take();
@@ -564,10 +625,24 @@ namespace Service
                     continue;
                 }
 
+                // An abandoned one-shot is retried ahead of the queue
+                // and of colour: a lost power/brightness frame breaks
+                // the session invisibly, where a lost colour frame
+                // self-corrects on the next plan.
+                if (session.RetryPlain != null)
+                {
+                    byte[] retryPlain = session.RetryPlain;
+                    string retryKind = session.RetryKind;
+                    if (!TryIssue(session, retryPlain, retryKind, retryPlain: retryPlain)) return;
+                    session.RetryPlain = null;
+                    session.RetryKind = null;
+                    continue;
+                }
+
                 if (session.OneShots.Count > 0)
                 {
                     var (plain, kind) = session.OneShots.Peek();
-                    if (!TryIssue(session, plain, kind)) return;
+                    if (!TryIssue(session, plain, kind, retryPlain: plain)) return;
                     session.OneShots.Dequeue();
                     continue;
                 }
@@ -575,19 +650,65 @@ namespace Service
                 var group = NextColourGroup(session, now, out bool stripPaint);
                 if (group == null) return;
                 var (mask, r, g, b) = group.Value;
-                if (!TryIssue(session, GoveeProtocol.StaticColour(r, g, b, mask), "colour")) return;
+                if (!TryIssue(session, GoveeProtocol.StaticColour(r, g, b, mask), "colour", mask, session.Current.Generation)) return;
                 // Committed at issue, not at completion: the planner's
-                // record is "what the lamp was last told", and any write
-                // whose fate turns out worse than issued (fault,
-                // false, wedge) tears the whole session down — the
-                // planner is discarded with it, so an optimistic commit
-                // can never persist into a state the lamp isn't in. The
-                // 5 s full refresh bounds the one remaining gap, a frame
-                // the stack accepts but the lamp drops.
+                // record is "what the lamp was last told". If the write
+                // is later ABANDONED, the reap rolls this commit back
+                // (Uncommit / generation unmark) and the group is
+                // resent — the optimistic commit never persists into a
+                // state the lamp isn't in. If the write FAULTS instead,
+                // the session is torn down and the planner discarded
+                // with it. The 5 s full refresh bounds the one remaining
+                // gap, a frame the stack accepts but the lamp drops.
                 if (session.Planner != null) session.Planner.Commit(mask, r, g, b);
                 else if (stripPaint) session.LastStripGeneration = session.Current.Generation;
                 Interlocked.Increment(ref _framesSent);
             }
+        }
+
+        // Disposes of one abandoned write (v1.11.0). The stack never
+        // completed it within the abandon bound; the reap has already
+        // freed its slot, and the task is never awaited again — if the
+        // stack ever does finish it, the completion finds no tracker
+        // entry and swallows itself (see OnWriteCompleted). What remains
+        // here is undoing the write's optimistic effects and keeping the
+        // books:
+        //   * it is logged (GoveeWriteAbandoned) and counted in the
+        //     interval stats — the log line, not a reconnect, is now
+        //     where a wedge shows up;
+        //   * a colour write's commit is rolled back: zones segments go
+        //     back to unknown so the next plan resends them; a
+        //     whole-strip paint's generation is unmarked so the current
+        //     state repaints;
+        //   * a one-shot (power/brightness) is re-queued for retry —
+        //     losing one would leave the lamp off or dim all session;
+        //   * a heartbeat needs nothing: the next beat is due on its
+        //     own 2 s schedule regardless (NextHeartbeatTicks was set
+        //     at issue), and wedging beats are the cluster guard's and
+        //     the traffic watchdog's business, below;
+        //   * the cluster guard counts it: consecutive abandons with
+        //     no completion between them are a jammed stack, and only
+        //     then is the session dropped — the Drop/reconnect the
+        //     wedge used to cause on its own.
+        // Returns true when the guard fired and the pass must stop.
+        private bool HandleAbandoned(WriterSession session, GoveeAbandonedWrite abandoned, long now)
+        {
+            _writeStats.RecordAbandon();
+            bool jam = session.AbandonGuard.RecordAbandon(now, out int consecutive, out int windowCount);
+            _log("GoveeWriteAbandoned", Invariant($"kind={abandoned.Kind} outstandingMs={abandoned.OutstandingMs} consecutive={consecutive} windowAbandons={windowCount}"));
+            if (abandoned.RetryPlain != null)
+            {
+                session.RetryPlain = abandoned.RetryPlain;
+                session.RetryKind = abandoned.Kind;
+            }
+            else if (abandoned.Kind == "colour")
+            {
+                if (session.Planner != null) session.Planner.Uncommit(abandoned.Mask);
+                else if (session.LastStripGeneration == abandoned.Generation) session.LastStripGeneration = -1;
+            }
+            if (!jam) return false;
+            SignalWriteFailure(Invariant($"Govee write queue jam: {consecutive} consecutive writes abandoned without a completion (last kind {abandoned.Kind}; {windowCount} abandons in the last {GoveeAbandonGuard.WindowMs / 1000} s) — the stack is not completing writes"));
+            return true;
         }
 
         // The next colour group to write for the session's current
@@ -618,9 +739,17 @@ namespace Service
         // characteristic value and starts the write task, whose
         // completion is observed asynchronously (OnWriteCompleted).
         // Returns false when the budget is exhausted — the caller ends
-        // its pass and the next completion re-runs it. A synchronous
-        // failure to even start the write is signalled as a write
-        // failure (the worker will Drop) and also returns false.
+        // its pass and the next completion (or abandon) re-runs it. A
+        // synchronous failure to even start the write is signalled as a
+        // write failure (the worker will Drop) and also returns false.
+        //
+        // commitMask / commitGeneration / retryPlain are the write's
+        // rollback descriptor (see GoveeAbandonedWrite): what the reap
+        // needs to undo this write's optimistic commit if the stack
+        // never completes it. Colour writes pass their group's mask and
+        // the state's generation; one-shots pass their own plain frame
+        // as the retry; heartbeats pass nothing (the next beat is the
+        // retry).
         //
         // The characteristic's Value is set immediately before the
         // WriteValueAsync call that consumes it; the Tizen API takes the
@@ -633,10 +762,11 @@ namespace Service
         // first ~70 s). Since v1.10.1 MaxWritesInFlight = 1: a write is
         // always the only one in flight, so the snapshot question never
         // arises and no write can be stranded by a sibling.
-        private bool TryIssue(WriterSession session, byte[] plain, string kind)
+        private bool TryIssue(WriterSession session, byte[] plain, string kind,
+            ulong commitMask = 0, long commitGeneration = -1, byte[] retryPlain = null)
         {
             long now = Environment.TickCount64;
-            long id = session.Tracker.Begin(kind, now);
+            long id = session.Tracker.Begin(kind, now, commitMask, commitGeneration, retryPlain);
             if (id < 0) return false;
             // The pacing floor, between issue times, on the writer
             // thread: sleeping here delays only the writer's next issue,
@@ -674,22 +804,36 @@ namespace Service
         // budget slot, record the latency (the measurement v1.10.0
         // exists to finally take), feed the watchdog's notion of
         // progress, reset the reconnect backoff on colour success (the
-        // old worker did this after a successful write batch), and wake
-        // the writer to issue whatever is next. A faulted / cancelled /
-        // false write is signalled for the worker's Drop path.
+        // old worker did this after a successful write batch), reset
+        // the abandon cluster guard's run, and wake the writer to issue
+        // whatever is next. A faulted / cancelled / false write is
+        // signalled for the worker's Drop path.
         //
-        // Two guards make teardown safe: everything is wrapped (a
+        // Three guards make the edges safe: everything is wrapped (a
         // framework-thread callback must never throw back into the
-        // stack), and a completion whose session is no longer the live
-        // one is swallowed whole — no stats, no progress, no failure —
+        // stack); a completion whose session is no longer the live one
+        // is swallowed whole — no stats, no progress, no failure —
         // because its client is already gone and its news is about a
-        // session that no longer exists.
+        // session that no longer exists; and a completion whose tracker
+        // entry is already gone belongs to an ABANDONED write (v1.11.0)
+        // finishing late — its fault is observed (so it cannot surface
+        // as an unobserved-task exception) and then ignored: no stats
+        // (its latency would be fiction), no progress, no failure, and
+        // it must not free a slot in anyone's budget — the reap already
+        // freed its own.
         private void OnWriteCompleted(WriterSession session, long id, string kind, long startTicks, Task<bool> task)
         {
             try
             {
                 if (!ReferenceEquals(Volatile.Read(ref _writerSession), session)) return;
-                session.Tracker.Complete(id);
+                if (!session.Tracker.Complete(id))
+                {
+                    // An abandoned write finishing late (see the method
+                    // comment): observe any fault so it stays silent,
+                    // then swallow the completion whole.
+                    var ignored = task.Exception;
+                    return;
+                }
                 long now = Environment.TickCount64;
                 if (task.IsFaulted)
                 {
@@ -709,6 +853,7 @@ namespace Service
                 }
                 long latencyMs = now - startTicks;
                 _writeStats.Record(latencyMs);
+                session.AbandonGuard.RecordCompletion();
                 if (latencyMs > SlowWriteLogMs)
                     _log("GoveeSlowWrite", Invariant($"latencyMs={latencyMs} kind={kind}"));
                 _watchdog.Record(kind == "heartbeat" ? "heartbeat" : "write", now);
