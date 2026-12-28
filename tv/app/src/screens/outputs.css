@@ -21,7 +21,9 @@
   flex: 1;
   min-height: 0;
   display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
+  /* Three cards since the Govee card joined (1.7.0); the ESP32 buttons stack (below)
+     because side-by-side they no longer fit a card. */
+  grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 28px;
   margin-top: 36px;
 }
@@ -104,7 +106,7 @@
 .out-bars span { width: 5px; border-radius: 1px; background: #3a4555; }
 .out-bars span.on { background: var(--ui-ok); }
 
-.out-buttons { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; }
+.out-buttons { display: grid; grid-template-columns: minmax(0, 1fr); gap: 16px; }
 .out-buttons .ui-btn,
 .out-conn .ui-btn,
 .out-header-aside .ui-btn {
