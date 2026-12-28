@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Text.Json;
 using System.Threading;
+using System.Threading.Tasks;
 using Tizen.Network.Bluetooth;
 using static System.FormattableString;
 
@@ -10,11 +11,24 @@ namespace Service
     // Streams frames to a Govee TV backlight over Bluetooth LE, directly from
     // the TV (no camera, bridge or phone in the path).
     //
-    // Threading mirrors HyperHdrOutput: Offer() only swaps the newest frame
-    // into a one-slot mailbox and never blocks, so a lamp that is off, out of
-    // range or slow to connect cannot stall capture. A worker thread owns the
-    // scan/connect/write cycle and reconnects with the same 1 s -> 2 s -> 4 s
-    // -> 5 s (cap) backoff HyperHdrOutput uses.
+    // Threading (v1.10.0): three threads, one job each.
+    //   * The worker owns the session lifecycle — scan, connect, handshake —
+    //     and the planner side of the colour path: Offer() only swaps the
+    //     newest frame into a one-slot mailbox and never blocks, and the
+    //     worker turns each taken frame into a desired strip state
+    //     (GoveeDesiredState) published to the writer. It never waits on a
+    //     GATT write.
+    //   * The writer owns every steady-state GATT write (power, brightness,
+    //     colour, heartbeat). It re-plans from the newest desired state as
+    //     each write slot frees, with a bounded number of writes in flight,
+    //     so planning can never be blocked by the stack — see WriterLoop.
+    //   * The watchdog (GoveeWatchdog.cs) watches for progress and forces
+    //     the teardown + reconnect if a live session makes none.
+    // Until v1.9.0 the worker also wrote, waiting for each write task to
+    // complete before issuing the next; per-write completion on this stack
+    // is ~140 ms, so a zone tick's writes drained serially over ~0.4–0.9 s
+    // and the strip trailed the picture by up to a tick. That wait was the
+    // lag the writer thread exists to remove. GOVEE_NOTES.md has the story.
     //
     // Colour mapping: on the 14-segment layout (the H6098's, confirmed on
     // hardware 2026-12-28) the output sends per-segment zones — one masked
@@ -66,52 +80,83 @@ namespace Service
         // no colour frames flowed). The telemetry stays at its 1 s
         // threshold, so with the 1.5 s bound it would also catch any
         // 1–1.5 s completion if one ever existed.
+        //
+        // Since v1.10.0 the bound does double duty: it is still the
+        // blocking-wait deadline for the connect-time synchronous writes
+        // (subscribe, handshake), and it is the writer's wedge bound — a
+        // steady-state write that has been outstanding for longer than
+        // this is declared wedged and the session is torn down, exactly
+        // the failure the blocking wait used to surface, detected by the
+        // writer's reap instead of by sitting in the wait.
         private const int WriteTimeoutMs = 1500;
         private const int SlowWriteLogMs = 1000;
         private const int WatchdogIntervalMs = 1000;
         private const int StatusLogIntervalMs = 30000;
+        // The writer's in-flight budget (v1.10.0): at most this many GATT
+        // write tasks outstanding at once. A typical zone tick plans 3–6
+        // groups, so 4 lets a whole typical tick be in the stack's hands
+        // at once — the strip then trails the newest plan by about one
+        // write latency (~140 ms measured arithmetically on v1.7.1's
+        // serial path; v1.10.0's GoveeStatus latency stats replace that
+        // arithmetic with a measurement) instead of a full tick drain.
+        // The cap bounds the blast radius of a wedge: at most 4 tasks
+        // are ever abandoned to a teardown, and the writer issues
+        // nothing more until one completes, so tasks cannot accumulate.
+        private const int MaxWritesInFlight = 4;
+        // How often the writer wakes to reap completions, check the
+        // wedge bound and notice a due heartbeat / full refresh when
+        // nothing else woke it first. Bounds the wedge-detection delay
+        // to WriteTimeoutMs + ~this.
+        private const int WriterReapMs = 100;
         // Zone cadence and write pacing. v1.8.0 paced zone updates to a
         // 200 ms tick (5 Hz) and rationed writes behind a >16/channel
         // delta tolerance; on the TV that read as the strip trailing
         // and stepping behind a moving picture (v1.8.2 log: ~1.3–1.7
         // zone frames/s during a sweeping-colour test video). v1.9.0
-        // removes the tick: every offered capture frame (~7 Hz) is
-        // planned, the mailbox keeping only the newest, so coalescing
-        // is latest-only and nothing stale is ever queued. The delta
-        // tolerance lives in GoveeZones.cs (5 since v1.9.0). The write
-        // stall proved load-independent across all three write
-        // profiles (sustained ~7.5 writes/s in v1.7.1, sparse delta-only
-        // in v1.8.0, paced in v1.8.2 — ~1 stall/min each), so writes
-        // are no longer rationed for stability; they are spent on
-        // smoothness, and the 1.5 s bound + watchdog above remain the
-        // stall safety net.
+        // removed the tick and dropped the tolerance to 5: every offered
+        // capture frame (~7 Hz) is planned, the mailbox keeping only the
+        // newest, so coalescing is latest-only and nothing stale is ever
+        // queued. The delta tolerance lives in GoveeZones.cs (5 since
+        // v1.9.0). The write stall proved load-independent across all
+        // three write profiles (sustained ~7.5 writes/s in v1.7.1,
+        // sparse delta-only in v1.8.0, paced in v1.8.2 — ~1 stall/min
+        // each), so writes are no longer rationed for stability; they
+        // are spent on smoothness, and the 1.5 s bound + watchdog above
+        // remain the stall safety net.
         //
-        // Writes are still spaced at least WritePacingMs apart
-        // (measured from the previous write's completion) — a floor,
-        // not a ration. The budget: a fast sweep plans ~3–6 groups per
-        // tick at ~7 ticks/s ≈ 20–40 writes/s; at the old 40 ms pacing
-        // (25 writes/s cap) the pacing itself would throttle that and
-        // add lag, so v1.9.0 uses 25 ms (40 writes/s cap) — above the
-        // sweep load, still on the order of one BLE connection
-        // interval between operations. A pathological tick (14
-        // singleton groups) spreads over ≥350 ms; while it drains,
-        // newer frames coalesce in the mailbox, so the plan rate
-        // self-throttles instead of queueing stale colours.
+        // Writes are still spaced at least WritePacingMs apart — a
+        // floor, not a ration — but since v1.10.0 it is measured between
+        // ISSUE times on the writer thread (the old code measured from
+        // the previous write's completion, which only made sense when
+        // the same thread waited for both). 25 ms ≈ one BLE connection
+        // interval on TV stacks, a 40 writes/s cap: above a fast sweep's
+        // legitimate demand (~20–40 writes/s at 3–6 groups × ~7 plans/s),
+        // so pacing does not throttle real sweeps, and a pathological
+        // 14-singleton plan spreads over ≥350 ms while newer states
+        // coalesce in the mailbox — the plan rate self-throttles instead
+        // of queueing stale colours.
         private const int WritePacingMs = 25;
 
         private readonly GoveeSettings _settings;
         private readonly Action<string, string> _log;
         private readonly AutoResetEvent _wake = new AutoResetEvent(false);
+        private readonly AutoResetEvent _writerWake = new AutoResetEvent(false);
         private readonly CancellationTokenSource _cts = new CancellationTokenSource();
         private readonly GoveeWatchdog _watchdog = new GoveeWatchdog();
+        private readonly GoveeStateMailbox _desired = new GoveeStateMailbox();
+        private readonly GoveeWriteStats _writeStats = new GoveeWriteStats();
         private readonly object _teardownLock = new object();
+        private readonly bool _zonesEnabled;
         private Thread _worker;
+        private Thread _writerThread;
         private Thread _watchdogThread;
 
         private EdgeFrame _pending;                 // mailbox, swapped atomically
         private BluetoothGattClient _client;        // owned by the worker thread
         private BluetoothGattCharacteristic _write; // resolved after each connect
         private BluetoothGattCharacteristic _read;  // ditto; notifications counted from it
+        private WriterSession _writerSession;       // the live session the writer writes for (Volatile access)
+        private string _writeFailure;               // first writer-reported failure (Interlocked/Volatile access)
         private volatile string _dropReason;        // set by the connection-state event
         private volatile string _foundAddress;      // scan result (worker + scan event)
         private volatile string _foundName;
@@ -120,10 +165,11 @@ namespace Service
         private long _nextConnectTicks;
         // Encrypted-session state (aes_rc4_psk only; all null/false on the
         // plaintext path). _cipher is written by the worker thread at
-        // handshake time and read by the notification handler — always via
-        // Volatile. The queue + signal exist only so Connect() can await
-        // handshake replies; after the handshake the handler decrypts and
-        // drains acks itself.
+        // handshake time and read by the notification handler and the
+        // writer — always via Volatile. (FrameCipher is safe for
+        // concurrent use: its RC4 schedule is cloned per call.) The queue
+        // + signal exist only so Connect() can await handshake replies;
+        // after the handshake the handler decrypts and drains acks itself.
         private GoveeCrypto.FrameCipher _cipher;
         private volatile bool _handshakePending;
         private readonly Queue<byte[]> _rxQueue = new Queue<byte[]>();
@@ -131,15 +177,13 @@ namespace Service
         private readonly ManualResetEventSlim _rxSignal = new ManualResetEventSlim(false);
         private HashSet<string> _handshakeEchoes;   // raw wire hex of the handshake frames
         private long _echoFilterUntilTicks;
-        private long _nextHeartbeatTicks;           // worker-owned
         private long _lastNotificationTicks;        // last lamp reply (handler thread writes)
         private long _nextStatusLogTicks;           // worker-owned
-        // Zone state (v1.8.0): the planner exists only on the 14-segment
-        // layout; the map is built from the first frame with that geometry.
-        // Both are worker-thread only, like the rest of the send path.
-        private readonly GoveeZonePlanner _zonePlanner;
+        // Zone mapping (v1.8.0): built by the worker from the first frame
+        // with the layout geometry. The planner itself is per-session and
+        // lives in the WriterSession — the writer is its only user now.
         private int[] _zoneMap;
-        private long _lastWriteTicks;               // worker-owned (WritePacket pacing)
+        private long _publishGeneration;            // worker-owned (whole-strip publish counter)
         private int _scanErrorLogged;               // scan handler logs at most once per scan
         private int _backoffMs = 1000;
         private int _consecutiveFailures;           // reset by the first successful colour write
@@ -153,13 +197,12 @@ namespace Service
         {
             _settings = settings;
             _log = log;
-            if (settings.SegmentCount == GoveeZoneMap.LayoutSegments)
-                _zonePlanner = new GoveeZonePlanner(settings.SegmentCount, GoveeZonePlanner.ColourTolerance, GoveeZonePlanner.FullRefreshMs);
+            _zonesEnabled = settings.SegmentCount == GoveeZoneMap.LayoutSegments;
         }
 
         // Per-segment zones in use: the segment count, or 0 when the output
         // sends the whole-strip average (any non-14 segment count).
-        public int Zones => _zonePlanner != null ? _settings.SegmentCount : 0;
+        public int Zones => _zonesEnabled ? _settings.SegmentCount : 0;
 
         public GoveeSettings Settings => _settings;
 
@@ -171,7 +214,7 @@ namespace Service
 
         // Status panel section. "connected" means the GATT connection is open
         // and the write characteristic was resolved; framesSent counts colour
-        // frames the lamp accepted a write for.
+        // frames the writer has handed to the stack.
         public void WriteStatus(Utf8JsonWriter w)
         {
             w.WriteStartObject();
@@ -197,6 +240,8 @@ namespace Service
             MarkStateChanged();
             _worker = new Thread(WorkerLoop) { IsBackground = true, Name = "Govee BLE sender" };
             _worker.Start();
+            _writerThread = new Thread(WriterLoop) { IsBackground = true, Name = "Govee BLE writer" };
+            _writerThread.Start();
             _watchdogThread = new Thread(WatchdogLoop) { IsBackground = true, Name = "Govee watchdog" };
             _watchdogThread.Start();
         }
@@ -219,9 +264,15 @@ namespace Service
         {
             _cts.Cancel();
             _wake.Set();
+            _writerWake.Set();
+            // The writer stops issuing at once; its in-flight tasks belong
+            // to a client being torn down, and their completions check the
+            // session before touching anything (see OnWriteCompleted).
+            EndSession();
             // A scan can run for ScanTimeoutMs; give the worker time to leave it
             // cleanly before the client is closed from here.
             _worker?.Join(ScanTimeoutMs + ConnectTimeoutMs + 1000);
+            _writerThread?.Join(2000);
             _watchdogThread?.Join(2000);
             CloseClient();
         }
@@ -277,52 +328,37 @@ namespace Service
                     string reason = _dropReason;
                     if (reason != null) { Drop(reason); continue; }
 
+                    // A steady-state write failed (faulted, returned false,
+                    // or wedged past the bound — the writer detects, the
+                    // worker tears down, like every other failure).
+                    string writeFailure = Volatile.Read(ref _writeFailure);
+                    if (writeFailure != null) { Drop(writeFailure); continue; }
+
                     // Periodic liveness line while connected: a future stall
                     // shows up as this line stopping, with the last-ack age
-                    // already large in the final one.
+                    // already large in the final one. Since v1.10.0 it also
+                    // carries the interval's write-latency measurement
+                    // (writes completed / mean / max, drained from
+                    // GoveeWriteStats): the per-write latency the serial
+                    // path never let us observe directly.
                     long statusNow = Environment.TickCount64;
                     if (statusNow >= _nextStatusLogTicks)
                     {
                         _nextStatusLogTicks = statusNow + StatusLogIntervalMs;
                         long lastNotification = Interlocked.Read(ref _lastNotificationTicks);
-                        _log("GoveeStatus", Invariant($"frames={Interlocked.Read(ref _framesSent)} notifications={Interlocked.Read(ref _notifications)} lastAckAgeMs={(lastNotification == 0 ? -1 : statusNow - lastNotification)} session={(_settings.UseEncryption ? GoveeSettings.EncryptionAesRc4Psk : GoveeSettings.EncryptionNone)}"));
+                        _writeStats.Drain(out long writeCount, out long writeAvgMs, out long writeMaxMs);
+                        _log("GoveeStatus", Invariant($"frames={Interlocked.Read(ref _framesSent)} notifications={Interlocked.Read(ref _notifications)} lastAckAgeMs={(lastNotification == 0 ? -1 : statusNow - lastNotification)} writes={writeCount} writeAvgMs={writeAvgMs} writeMaxMs={writeMaxMs} session={(_settings.UseEncryption ? GoveeSettings.EncryptionAesRc4Psk : GoveeSettings.EncryptionNone)}"));
                     }
 
-                    // The encrypted session's heartbeat: fixed-rate every
-                    // 2 s while connected, whether or not a colour frame is
-                    // pending — the lamp drops a quiet link (see the pacing
-                    // constants). A failed beat write drops the connection
-                    // like any other failed write (the catch below).
-                    if (Volatile.Read(ref _cipher) != null && Environment.TickCount64 >= _nextHeartbeatTicks)
-                    {
-                        WriteSessionFrame(GoveeProtocol.Heartbeat());
-                        _watchdog.Record("heartbeat", Environment.TickCount64);
-                        _nextHeartbeatTicks = Environment.TickCount64 + HeartbeatIntervalMs;
-                    }
-
-                    // Every offered frame is planned (v1.9.0 — the v1.8.0
-                    // 200 ms zone tick is gone). The mailbox holds only
-                    // the newest frame, so taking it here is latest-only
-                    // coalescing: if writes are still draining an earlier
-                    // frame's groups, the frames offered meanwhile have
-                    // already collapsed into this one — nothing stale is
-                    // ever queued behind them.
+                    // Every offered frame becomes the newest desired state
+                    // for the writer (v1.10.0). The EdgeFrame mailbox holds
+                    // only the newest frame and the state mailbox only the
+                    // newest state, so publishing here is latest-only
+                    // coalescing at both hops: the writer plans from this
+                    // state, never from a queue of stale ones.
                     var next = Interlocked.Exchange(ref _pending, null);
                     if (next == null) continue;
-
-                    var writes = BuildColourFrames(next, Environment.TickCount64, out bool planned);
-                    foreach (var (mask, r, g, b) in writes)
-                    {
-                        WriteSessionFrame(GoveeProtocol.StaticColour(r, g, b, mask));
-                        if (planned) _zonePlanner.Commit(mask, r, g, b);
-                    }
-                    // framesSent counts frames the lamp was actually written:
-                    // a zone tick whose colours all match the last sent ones
-                    // writes nothing and is not counted (the heartbeat above
-                    // still proves the link on those ticks).
-                    if (writes.Length > 0) Interlocked.Increment(ref _framesSent);
-                    Interlocked.Exchange(ref _backoffMs, 1000);
-                    Interlocked.Exchange(ref _consecutiveFailures, 0);
+                    PublishDesired(next);
                 }
                 catch (Exception ex)
                 {
@@ -338,41 +374,339 @@ namespace Service
             }
         }
 
-        // The frames to write for one captured frame: one (segment mask,
-        // colour) entry per GATT static-colour frame. On the 14-segment
-        // layout the zone planner decides (planned = true; the caller
-        // commits each group it manages to write). Any other geometry
-        // falls back to the whole-strip mapping: the average of all edge
-        // samples under a mask covering every configured segment.
-        private (ulong Mask, byte R, byte G, byte B)[] BuildColourFrames(EdgeFrame frame, long nowTicks, out bool planned)
+        // The worker's half of the colour path: turn one captured frame
+        // into the desired strip state and hand it to the writer. On the
+        // 14-segment layout that is the per-segment target colours (the
+        // writer's planner diffs them); any other geometry publishes the
+        // whole-strip average with a fresh generation, preserving the
+        // fallback's resend-per-publish behaviour.
+        private void PublishDesired(EdgeFrame frame)
         {
-            planned = false;
-            var planner = _zonePlanner;
-            if (planner != null && frame.Rgb.Length == GoveeZoneMap.LayoutSegments * 3)
+            if (_zonesEnabled && frame.Rgb.Length == GoveeZoneMap.LayoutSegments * 3)
             {
                 var map = _zoneMap ??= GoveeZoneMap.BuildMap(
                     _settings.SegmentCount, frame.H, frame.V, _settings.ZoneStart, _settings.ZoneFlip);
                 if (map != null)
                 {
-                    planned = true;
-                    return planner.Plan(GoveeZoneMap.SegmentColours(frame.Rgb, map), nowTicks);
+                    _desired.Publish(GoveeDesiredState.ForSegments(GoveeZoneMap.SegmentColours(frame.Rgb, map)));
+                    _writerWake.Set();
+                    return;
                 }
             }
 
             long r = 0, g = 0, b = 0;
             int samples = frame.Rgb.Length / 3;
-            if (samples == 0) return Array.Empty<(ulong, byte, byte, byte)>();
+            if (samples == 0) return;
             for (int i = 0; i < frame.Rgb.Length; i += 3)
             {
                 r += frame.Rgb[i];
                 g += frame.Rgb[i + 1];
                 b += frame.Rgb[i + 2];
             }
-            return new[]
+            _desired.Publish(GoveeDesiredState.ForStrip(
+                (byte)(r / samples), (byte)(g / samples), (byte)(b / samples),
+                Interlocked.Increment(ref _publishGeneration)));
+            _writerWake.Set();
+        }
+
+        // ----------------------------------------------------------------
+        // The writer (v1.10.0)
+        //
+        // A WriterSession is everything one connection's steady-state
+        // writing needs, created fresh by Connect() and discarded whole at
+        // teardown: the GATT endpoints, the session cipher, a NEW zone
+        // planner (so "planner reset on (re)connect" is the object's
+        // lifetime, not a method — the writer's committed state can never
+        // leak into a new session), the in-flight tracker, and the queue
+        // of session one-shots (power, brightness) that open the session.
+        // The output publishes the live session with a Volatile write;
+        // every write completion captures its session and checks it is
+        // still the live one before touching shared state, so a task
+        // abandoned by a teardown finishes — whenever the stack gets
+        // round to it — into a no-op.
+        private sealed class WriterSession
+        {
+            public readonly BluetoothGattClient Client;
+            public readonly BluetoothGattCharacteristic WriteChar;
+            public readonly GoveeCrypto.FrameCipher Cipher;   // null: plaintext session
+            public readonly GoveeZonePlanner Planner;          // null: whole-strip output
+            public readonly GoveeWriteTracker Tracker = new GoveeWriteTracker(MaxWritesInFlight);
+            // Filled by Connect() BEFORE the session is published; only
+            // the writer dequeues afterwards, so it needs no lock.
+            public readonly Queue<(byte[] Plain, string Kind)> OneShots = new Queue<(byte[] Plain, string Kind)>();
+            public GoveeDesiredState Current;                  // writer-owned: newest state taken
+            public long LastStripGeneration = -1;              // writer-owned
+            public long NextHeartbeatTicks;                    // writer-owned
+            public long LastIssueTicks;                        // writer-owned (pacing)
+
+            public WriterSession(BluetoothGattClient client, BluetoothGattCharacteristic writeChar,
+                GoveeCrypto.FrameCipher cipher, GoveeZonePlanner planner)
             {
-                (GoveeProtocol.AllSegmentsMask(_settings.SegmentCount),
-                 (byte)(r / samples), (byte)(g / samples), (byte)(b / samples)),
-            };
+                Client = client;
+                WriteChar = writeChar;
+                Cipher = cipher;
+                Planner = planner;
+            }
+        }
+
+        // Opens the writer's side of a freshly handshaken connection:
+        // power + brightness become the session's first one-shot writes
+        // (ahead of any colour), the heartbeat schedule starts, and the
+        // writer is woken. Called by Connect() on the worker thread.
+        private void BeginSession(BluetoothGattClient client, BluetoothGattCharacteristic writeChar)
+        {
+            var session = new WriterSession(client, writeChar, Volatile.Read(ref _cipher),
+                _zonesEnabled
+                    ? new GoveeZonePlanner(_settings.SegmentCount, GoveeZonePlanner.ColourTolerance, GoveeZonePlanner.FullRefreshMs)
+                    : null);
+            session.OneShots.Enqueue((GoveeProtocol.Power(true), "power"));
+            session.OneShots.Enqueue((GoveeProtocol.Brightness(_settings.Brightness), "brightness"));
+            session.NextHeartbeatTicks = Environment.TickCount64 + HeartbeatIntervalMs;
+            Volatile.Write(ref _writeFailure, null);
+            Volatile.Write(ref _writerSession, session);
+            _writerWake.Set();
+        }
+
+        // Closes the writer's side: the writer stops issuing at once (its
+        // loop checks the live session before every step), any desired
+        // state from the dying session is dropped, and in-flight tasks
+        // become stale — their completions will find a different (or no)
+        // live session and swallow themselves.
+        private void EndSession()
+        {
+            Volatile.Write(ref _writerSession, null);
+            _desired.Clear();
+            _writerWake.Set();
+        }
+
+        // How a write-path failure reaches the worker, which owns every
+        // teardown: the first failure wins, is counted once, and wakes
+        // the worker to Drop. Later failures in the same episode find
+        // the field already set and are the same news.
+        private void SignalWriteFailure(string reason)
+        {
+            if (Interlocked.CompareExchange(ref _writeFailure, reason, null) == null)
+            {
+                Interlocked.Increment(ref _writeErrors);
+                _wake.Set();
+            }
+        }
+
+        private void WriterLoop()
+        {
+            var token = _cts.Token;
+            var waits = new WaitHandle[] { _writerWake, token.WaitHandle };
+            while (!token.IsCancellationRequested)
+            {
+                var session = Volatile.Read(ref _writerSession);
+                // Woken by: a published state, a write completion, a
+                // session change — or the reap cadence, which bounds how
+                // late the wedge check, a due heartbeat and a due full
+                // refresh can be noticed when nothing else stirs.
+                WaitHandle.WaitAny(waits, session == null ? 200 : WriterReapMs);
+                if (token.IsCancellationRequested) break;
+                session = Volatile.Read(ref _writerSession);
+                if (session == null) continue;
+                try { WriterDrain(session); }
+                catch (Exception ex) { SignalWriteFailure(ex.Message); }
+            }
+        }
+
+        // Issues everything currently issuable for the session, then
+        // returns. The order within a pass is the session's priorities:
+        // a wedged write is declared before anything new is sent; the
+        // newest desired state is taken; a due heartbeat goes before
+        // colour (it must never queue behind a colour drain — the lamp
+        // drops a link with no write for ~10 s, and with completions at
+        // ~140 ms a heartbeat waits at most for one in-flight slot, two
+        // orders of magnitude inside that patience); the session's
+        // one-shots precede colour; then ONE colour group is planned
+        // from the newest state and issued, and the pass loops to plan
+        // the next group from whatever state is newest by then. That
+        // re-plan per group is the point of the restructure: no group
+        // on the wire is ever older than the plan that produced the
+        // previous group plus one write.
+        //
+        // Nothing here waits for a write to complete. When the in-flight
+        // budget is exhausted the pass simply ends; the next completion
+        // (or the reap cadence, if the outstanding writes are wedged)
+        // runs it again.
+        private void WriterDrain(WriterSession session)
+        {
+            while (!_cts.IsCancellationRequested && ReferenceEquals(Volatile.Read(ref _writerSession), session))
+            {
+                long now = Environment.TickCount64;
+
+                if (session.Tracker.TryWedge(now, WriteTimeoutMs, out _, out string wedgedKind))
+                {
+                    SignalWriteFailure(Invariant($"GATT write ({wedgedKind}) did not complete within {WriteTimeoutMs} ms"));
+                    return;
+                }
+
+                var fresh = _desired.Take();
+                if (fresh != null) session.Current = fresh;
+
+                if (session.Cipher != null && now >= session.NextHeartbeatTicks)
+                {
+                    if (!TryIssue(session, GoveeProtocol.Heartbeat(), "heartbeat")) return;
+                    session.NextHeartbeatTicks = Environment.TickCount64 + HeartbeatIntervalMs;
+                    continue;
+                }
+
+                if (session.OneShots.Count > 0)
+                {
+                    var (plain, kind) = session.OneShots.Peek();
+                    if (!TryIssue(session, plain, kind)) return;
+                    session.OneShots.Dequeue();
+                    continue;
+                }
+
+                var group = NextColourGroup(session, now, out bool stripPaint);
+                if (group == null) return;
+                var (mask, r, g, b) = group.Value;
+                if (!TryIssue(session, GoveeProtocol.StaticColour(r, g, b, mask), "colour")) return;
+                // Committed at issue, not at completion: the planner's
+                // record is "what the lamp was last told", and any write
+                // whose fate turns out worse than issued (fault,
+                // false, wedge) tears the whole session down — the
+                // planner is discarded with it, so an optimistic commit
+                // can never persist into a state the lamp isn't in. The
+                // 5 s full refresh bounds the one remaining gap, a frame
+                // the stack accepts but the lamp drops.
+                if (session.Planner != null) session.Planner.Commit(mask, r, g, b);
+                else if (stripPaint) session.LastStripGeneration = session.Current.Generation;
+                Interlocked.Increment(ref _framesSent);
+            }
+        }
+
+        // The next colour group to write for the session's current
+        // desired state, or null when the lamp is already showing it.
+        // Zones: the planner's first group (the rest are re-planned
+        // after this one is issued — see WriterDrain). Whole-strip: the
+        // average colour, repainted whenever the worker has published a
+        // newer generation than the one last issued.
+        private (ulong Mask, byte R, byte G, byte B)? NextColourGroup(WriterSession session, long nowTicks, out bool stripPaint)
+        {
+            stripPaint = false;
+            var current = session.Current;
+            if (current == null) return null;
+            if (current.IsZones)
+            {
+                var planner = session.Planner;
+                if (planner == null) return null;
+                var groups = planner.Plan(current.SegmentTargets, nowTicks);
+                return groups.Length > 0 ? groups[0] : ((ulong Mask, byte R, byte G, byte B)?)null;
+            }
+            if (current.Generation == session.LastStripGeneration) return null;
+            stripPaint = true;
+            return (GoveeProtocol.AllSegmentsMask(_settings.SegmentCount), current.R, current.G, current.B);
+        }
+
+        // Hands one frame to the stack WITHOUT waiting for it: reserves
+        // a budget slot, applies the pacing floor, encrypts, sets the
+        // characteristic value and starts the write task, whose
+        // completion is observed asynchronously (OnWriteCompleted).
+        // Returns false when the budget is exhausted — the caller ends
+        // its pass and the next completion re-runs it. A synchronous
+        // failure to even start the write is signalled as a write
+        // failure (the worker will Drop) and also returns false.
+        //
+        // The characteristic's Value is set immediately before the
+        // WriteValueAsync call that consumes it; the Tizen API takes the
+        // characteristic (not a byte array), so the value must be read
+        // by the stack during the call — the design assumes each call
+        // snapshots the value it is handed. That assumption is the one
+        // thing only the TV test can prove for concurrent in-flight
+        // writes (the serial path never overlapped them); if segments
+        // ever show each other's colours, MaxWritesInFlight = 1 removes
+        // the overlap without changing anything else.
+        private bool TryIssue(WriterSession session, byte[] plain, string kind)
+        {
+            long now = Environment.TickCount64;
+            long id = session.Tracker.Begin(kind, now);
+            if (id < 0) return false;
+            // The pacing floor, between issue times, on the writer
+            // thread: sleeping here delays only the writer's next issue,
+            // never the planner or the capture.
+            long last = session.LastIssueTicks;
+            if (last != 0)
+            {
+                long waitMs = WritePacingMs - (Environment.TickCount64 - last);
+                if (waitMs > 0) Thread.Sleep((int)waitMs);
+            }
+            session.LastIssueTicks = Environment.TickCount64;
+            byte[] packet = session.Cipher != null ? session.Cipher.Encrypt(plain) : plain;
+            Task<bool> task;
+            long start = Environment.TickCount64;
+            try
+            {
+                session.WriteChar.Value = packet;
+                task = session.Client.WriteValueAsync(session.WriteChar);
+                if (task == null) throw new InvalidOperationException("GATT write returned no task");
+            }
+            catch (Exception ex)
+            {
+                session.Tracker.Complete(id);
+                SignalWriteFailure(ex.Message);
+                return false;
+            }
+            task.ContinueWith(t => OnWriteCompleted(session, id, kind, start, t),
+                CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+            return true;
+        }
+
+        // A write task finished — on whatever thread the stack completed
+        // it (ExecuteSynchronously). This is where the old serial path's
+        // wait used to unblock; now it just keeps the books: free the
+        // budget slot, record the latency (the measurement v1.10.0
+        // exists to finally take), feed the watchdog's notion of
+        // progress, reset the reconnect backoff on colour success (the
+        // old worker did this after a successful write batch), and wake
+        // the writer to issue whatever is next. A faulted / cancelled /
+        // false write is signalled for the worker's Drop path.
+        //
+        // Two guards make teardown safe: everything is wrapped (a
+        // framework-thread callback must never throw back into the
+        // stack), and a completion whose session is no longer the live
+        // one is swallowed whole — no stats, no progress, no failure —
+        // because its client is already gone and its news is about a
+        // session that no longer exists.
+        private void OnWriteCompleted(WriterSession session, long id, string kind, long startTicks, Task<bool> task)
+        {
+            try
+            {
+                if (!ReferenceEquals(Volatile.Read(ref _writerSession), session)) return;
+                session.Tracker.Complete(id);
+                long now = Environment.TickCount64;
+                if (task.IsFaulted)
+                {
+                    var ex = task.Exception?.InnerException ?? task.Exception;
+                    SignalWriteFailure(ex?.Message ?? "GATT write faulted");
+                    return;
+                }
+                if (task.IsCanceled)
+                {
+                    SignalWriteFailure("GATT write was cancelled");
+                    return;
+                }
+                if (!task.Result)
+                {
+                    SignalWriteFailure("GATT write returned false");
+                    return;
+                }
+                long latencyMs = now - startTicks;
+                _writeStats.Record(latencyMs);
+                if (latencyMs > SlowWriteLogMs)
+                    _log("GoveeSlowWrite", Invariant($"latencyMs={latencyMs} kind={kind}"));
+                _watchdog.Record(kind == "heartbeat" ? "heartbeat" : "write", now);
+                if (kind == "colour")
+                {
+                    Interlocked.Exchange(ref _backoffMs, 1000);
+                    Interlocked.Exchange(ref _consecutiveFailures, 0);
+                }
+                _writerWake.Set();
+            }
+            catch { }
         }
 
         private void Connect()
@@ -430,12 +764,14 @@ namespace Service
                     ?? throw new InvalidOperationException($"Govee notification descriptor {GoveeProtocol.CccdUuid} not found on {address}");
                 cccd.Value = new byte[] { 0x01, 0x00 };
                 // Bounded like every write (GoveeTaskWait): the same
-                // unbounded GetResult() pattern that wedged WritePacket.
-                // It shares WriteTimeoutMs and the slow-write telemetry.
+                // unbounded GetResult() pattern that wedged the old
+                // WritePacket. It shares WriteTimeoutMs and the slow-write
+                // telemetry, and its latency joins the write stats.
                 long subscribeStart = Environment.TickCount64;
                 if (!GoveeTaskWait.Result(client.WriteValueAsync(cccd), WriteTimeoutMs, _cts.Token, "enabling Govee notifications (subscribe)"))
                     throw new InvalidOperationException("enabling Govee notifications returned false");
                 long subscribeMs = Environment.TickCount64 - subscribeStart;
+                _writeStats.Record(subscribeMs);
                 if (subscribeMs > SlowWriteLogMs)
                     _log("GoveeSlowWrite", Invariant($"latencyMs={subscribeMs} kind=subscribe"));
                 _watchdog.Record("subscribe", Environment.TickCount64);
@@ -445,15 +781,14 @@ namespace Service
                 // starting with Power/Brightness below — goes out encrypted.
                 if (_settings.UseEncryption) RunHandshake();
 
-                // Power on and apply the configured brightness cap once per
-                // connection; colour frames then follow at capture rate.
-                WriteSessionFrame(GoveeProtocol.Power(true));
-                WriteSessionFrame(GoveeProtocol.Brightness(_settings.Brightness));
-                // A new session starts from an unknown strip state: the
-                // zone planner forgets what it last sent, so its first
-                // frame repaints every segment and goes out at once.
-                _zonePlanner?.Reset();
-                _nextHeartbeatTicks = Environment.TickCount64 + HeartbeatIntervalMs;
+                // The session is live: hand it to the writer, whose first
+                // one-shot writes are Power on and the configured
+                // brightness cap (they precede any colour; the lamp is lit
+                // a few hundred ms after this log line rather than before
+                // it, the one visible difference from the old serial path,
+                // which wrote them synchronously here). The writer's fresh
+                // planner repaints every segment from its first plan.
+                BeginSession(client, write);
                 _nextStatusLogTicks = Environment.TickCount64 + StatusLogIntervalMs;
                 MarkStateChanged();
                 _log("GoveeConnected", _settings.UseEncryption
@@ -464,6 +799,7 @@ namespace Service
             {
                 try { client.ConnectionStateChanged -= OnConnectionStateChanged; } catch { }
                 DetachRead();
+                EndSession();
                 ClearSession();
                 try { client.Dispose(); } catch { }
                 Volatile.Write(ref _client, null);
@@ -776,54 +1112,17 @@ namespace Service
             }
         }
 
-        // A control frame, encrypted under the session key when the session
-        // is encrypted (Power/Brightness/colour/heartbeat after the
-        // handshake); the plaintext session sends it as-is.
-        private void WriteSessionFrame(byte[] plain)
-        {
-            var cipher = Volatile.Read(ref _cipher);
-            WritePacket(cipher != null ? cipher.Encrypt(plain) : plain, PacketKind(plain));
-        }
-
-        // What a plaintext frame is, for the slow-write log — classified
-        // from the frame layouts in GoveeProtocol, before encryption.
-        private static string PacketKind(byte[] plain)
-        {
-            if (plain.Length >= 2 && plain[0] == 0xAA) return "heartbeat";
-            if (plain.Length >= 2 && plain[0] == 0x33)
-            {
-                switch (plain[1])
-                {
-                    case 0x01: return "power";
-                    case 0x04: return "brightness";
-                    case 0x05: return "colour";
-                }
-            }
-            return "other";
-        }
-
-        // One raw GATT write, exactly as given (handshake requests, and the
-        // plaintext session's frames via WriteSessionFrame).
+        // One raw GATT write, synchronously, exactly as given. Since
+        // v1.10.0 this serves ONLY the connect-time handshake (the frames
+        // are already wire-ready: BuildHandshakeRequest PSK-encrypts
+        // them): the handshake is a request/response exchange the worker
+        // must drive step by step, so it keeps the bounded blocking wait.
+        // Every steady-state write after the handshake goes through the
+        // writer (TryIssue) and never blocks anyone.
         private void WritePacket(byte[] packet, string kind = "other")
         {
             var client = Volatile.Read(ref _client) ?? throw new ObjectDisposedException("govee client");
             var write = _write ?? throw new ObjectDisposedException("govee characteristic");
-            // Paced: at least WritePacingMs between writes, measured
-            // from the previous write's completion. The writes are
-            // already without response (set in Connect, matching the
-            // reference). Pacing began in v1.8.0 as stall protection;
-            // the stall has since proven load-independent (see the
-            // constants), so the gap survives only as a floor that
-            // guarantees the stack a beat between operations, enforced
-            // here, in the one place every packet goes through (colour,
-            // heartbeat, handshake, power). Worker thread only, like
-            // the rest of the send path.
-            long lastWrite = _lastWriteTicks;
-            if (lastWrite != 0)
-            {
-                long waitMs = WritePacingMs - (Environment.TickCount64 - lastWrite);
-                if (waitMs > 0) Thread.Sleep((int)waitMs);
-            }
             write.Value = packet;
             // Bounded on purpose: the unbounded GetResult() here is what
             // killed v1.7.0 — when the link dropped mid-write the Tizen
@@ -839,24 +1138,15 @@ namespace Service
             // GoveeDisconnected line says WHICH packet died — heartbeat,
             // colour or everything alike decides the next fix.
             long writeStart = Environment.TickCount64;
-            try
-            {
-                if (!GoveeTaskWait.Result(client.WriteValueAsync(write), WriteTimeoutMs, _cts.Token, Invariant($"GATT write ({kind})")))
-                    throw new InvalidOperationException("GATT write returned false");
-            }
-            finally
-            {
-                _lastWriteTicks = Environment.TickCount64;
-            }
-            // Slow-write telemetry (v1.8.1): a write that completes but
-            // took over a second is the stack struggling. Logging the
-            // completion latency (and the packet kind) turned the timeout
-            // question into a measurement — and the measurement came back
-            // empty (see WriteTimeoutMs above): no completion has ever
-            // landed over the 1 s threshold. The telemetry stays; with
-            // the 1.5 s bound it would now catch a 1–1.5 s completion if
-            // one ever existed.
+            if (!GoveeTaskWait.Result(client.WriteValueAsync(write), WriteTimeoutMs, _cts.Token, Invariant($"GATT write ({kind})")))
+                throw new InvalidOperationException("GATT write returned false");
+            // Latency telemetry (v1.8.1's slow-write log; the stats
+            // accumulator is v1.10.0's): every completed write's latency
+            // is recorded, and a completion over the 1 s threshold is
+            // logged with its kind. Across the v1.8.x sessions no
+            // completion ever landed over that threshold.
             long writeMs = Environment.TickCount64 - writeStart;
+            _writeStats.Record(writeMs);
             if (writeMs > SlowWriteLogMs)
                 _log("GoveeSlowWrite", Invariant($"latencyMs={writeMs} kind={kind}"));
             _watchdog.Record("write", Environment.TickCount64);
@@ -903,6 +1193,11 @@ namespace Service
 
         private void CloseClient()
         {
+            // The writer stops first: no new writes are issued against a
+            // client that is about to disconnect, and the writes already
+            // in flight become stale (their completions swallow
+            // themselves — see OnWriteCompleted).
+            EndSession();
             var client = Interlocked.Exchange(ref _client, null);
             _watchdog.Deactivate();
             _write = null;
