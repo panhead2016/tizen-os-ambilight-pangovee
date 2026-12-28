@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Text.Json;
 using System.Threading;
 using Tizen.Network.Bluetooth;
@@ -27,6 +28,16 @@ namespace Service
         private const int ConnectTimeoutMs = 10000;
         private const int ScanTimeoutMs = 10000;
         private const int MaxBackoffMs = 5000;
+        // Encrypted-session pacing, from govee-ble-local's const.py: the app
+        // waits 6 s for the session-key reply and 1 s for the confirm (a
+        // missing confirm is not fatal); the lamp retransmits its handshake
+        // replies for ~1.2 s, filtered for 2 s; the heartbeat goes out every
+        // 2 s because the firmware drops a link with no write for ~10 s.
+        private const int HandshakeTimeoutMs = 6000;
+        private const int HandshakeConfirmTimeoutMs = 1000;
+        private const int EchoFilterWindowMs = 2000;
+        private const int HeartbeatIntervalMs = 2000;
+        private const int MaxQueuedNotifications = 64;
 
         private readonly GoveeSettings _settings;
         private readonly Action<string, string> _log;
@@ -44,6 +55,20 @@ namespace Service
         private volatile string _deviceAddress;     // address of the current/last connection
         private volatile string _deviceName;
         private long _nextConnectTicks;
+        // Encrypted-session state (aes_rc4_psk only; all null/false on the
+        // plaintext path). _cipher is written by the worker thread at
+        // handshake time and read by the notification handler — always via
+        // Volatile. The queue + signal exist only so Connect() can await
+        // handshake replies; after the handshake the handler decrypts and
+        // drains acks itself.
+        private GoveeCrypto.FrameCipher _cipher;
+        private volatile bool _handshakePending;
+        private readonly Queue<byte[]> _rxQueue = new Queue<byte[]>();
+        private readonly object _rxLock = new object();
+        private readonly ManualResetEventSlim _rxSignal = new ManualResetEventSlim(false);
+        private HashSet<string> _handshakeEchoes;   // raw wire hex of the handshake frames
+        private long _echoFilterUntilTicks;
+        private long _nextHeartbeatTicks;           // worker-owned
         private int _backoffMs = 1000;
         private int _consecutiveFailures;           // reset by the first successful colour write
         private long _framesSent;
@@ -76,6 +101,7 @@ namespace Service
             w.WriteString("deviceName", _deviceName);
             w.WriteString("deviceAddress", _deviceAddress);
             w.WriteBoolean("connected", IsConnected);
+            w.WriteString("session", _settings.UseEncryption ? GoveeSettings.EncryptionAesRc4Psk : GoveeSettings.EncryptionNone);
             w.WriteNumber("framesSent", Interlocked.Read(ref _framesSent));
             w.WriteNumber("writeErrors", Interlocked.Read(ref _writeErrors));
             w.WriteNumber("notifications", Interlocked.Read(ref _notifications));
@@ -135,11 +161,22 @@ namespace Service
                     string reason = _dropReason;
                     if (reason != null) { Drop(reason); continue; }
 
+                    // The encrypted session's heartbeat: fixed-rate every
+                    // 2 s while connected, whether or not a colour frame is
+                    // pending — the lamp drops a quiet link (see the pacing
+                    // constants). A failed beat write drops the connection
+                    // like any other failed write (the catch below).
+                    if (Volatile.Read(ref _cipher) != null && Environment.TickCount64 >= _nextHeartbeatTicks)
+                    {
+                        WriteSessionFrame(GoveeProtocol.Heartbeat());
+                        _nextHeartbeatTicks = Environment.TickCount64 + HeartbeatIntervalMs;
+                    }
+
                     var next = Interlocked.Exchange(ref _pending, null);
                     if (next == null) continue;
 
                     foreach (var (mask, r, g, b) in BuildColourFrames(next))
-                        WritePacket(GoveeProtocol.StaticColour(r, g, b, mask));
+                        WriteSessionFrame(GoveeProtocol.StaticColour(r, g, b, mask));
                     Interlocked.Increment(ref _framesSent);
                     Interlocked.Exchange(ref _backoffMs, 1000);
                     Interlocked.Exchange(ref _consecutiveFailures, 0);
@@ -220,7 +257,12 @@ namespace Service
                 // marker if the lamp carries one, then subscribe to
                 // notifications on the read characteristic. v1.6.1 skipped
                 // both and the lamp dropped the link within seconds.
-                string markerLabel = ReadEncryptionMarker(client, service);
+                //
+                // The encrypted path skips the marker read: an aes_rc4_psk
+                // lamp selects its session from its advertisement, not from
+                // …2b12 (absent on the H6098), and its session is set up by
+                // the handshake after the subscription instead.
+                string markerLabel = _settings.UseEncryption ? null : ReadEncryptionMarker(client, service);
 
                 read.ValueChanged += OnReadValueChanged;
                 var cccd = read.GetDescriptor(GoveeProtocol.CccdUuid)
@@ -229,21 +271,117 @@ namespace Service
                 if (!client.WriteValueAsync(cccd).GetAwaiter().GetResult())
                     throw new InvalidOperationException("enabling Govee notifications returned false");
 
+                // The encrypted session's handshake, before any control
+                // frame; on success _cipher is set and every later frame —
+                // starting with Power/Brightness below — goes out encrypted.
+                if (_settings.UseEncryption) RunHandshake();
+
                 // Power on and apply the configured brightness cap once per
                 // connection; colour frames then follow at capture rate.
-                WritePacket(GoveeProtocol.Power(true));
-                WritePacket(GoveeProtocol.Brightness(_settings.Brightness));
-                _log("GoveeConnected", Invariant($"{name} ({address}) segments={_settings.SegmentCount} brightness={_settings.Brightness} marker={markerLabel}"));
+                WriteSessionFrame(GoveeProtocol.Power(true));
+                WriteSessionFrame(GoveeProtocol.Brightness(_settings.Brightness));
+                _nextHeartbeatTicks = Environment.TickCount64 + HeartbeatIntervalMs;
+                _log("GoveeConnected", _settings.UseEncryption
+                    ? Invariant($"{name} ({address}) segments={_settings.SegmentCount} brightness={_settings.Brightness} session={GoveeSettings.EncryptionAesRc4Psk}")
+                    : Invariant($"{name} ({address}) segments={_settings.SegmentCount} brightness={_settings.Brightness} marker={markerLabel}"));
             }
             catch
             {
                 try { client.ConnectionStateChanged -= OnConnectionStateChanged; } catch { }
                 DetachRead();
+                ClearSession();
                 try { client.Dispose(); } catch { }
                 Volatile.Write(ref _client, null);
                 _write = null;
                 throw;
             }
+        }
+
+        // The aes_rc4_psk handshake (govee-ble-local's transport/handshake.py
+        // driven as in connection.py's _handshake): write the e7 01 request,
+        // wait for the reply carrying the device-chosen session key, then
+        // write the e7 02 confirm and wait briefly for its ack — a missing
+        // confirm ack is not fatal, but nothing else may be sent while it is
+        // in flight. Runs on the worker thread, after the notification
+        // subscription, before any control frame. A fresh handshake runs on
+        // every connection: the session key is per-link, so a reconnect
+        // re-negotiates it (the reference never re-handshakes mid-session;
+        // its second handshake in the 2026-12-28 frames log is a fresh link
+        // after an idle disconnect).
+        //
+        // The raw wire bytes of every handshake frame seen (plus our step-2
+        // request) are remembered: the lamp retransmits its replies ~1 s
+        // later, and a retransmit decrypted under the session key is noise —
+        // the handler drops raw matches inside the echo window, as the
+        // reference does (HANDSHAKE_ECHO_WINDOW).
+        private void RunHandshake()
+        {
+            lock (_rxLock) _rxQueue.Clear();
+            _rxSignal.Reset();
+            _handshakePending = true;
+            try
+            {
+                var echoes = new HashSet<string>();
+
+                WritePacket(GoveeCrypto.BuildHandshakeRequest(GoveeCrypto.StepRequestSessionKey));
+                byte[] sessionKey = null;
+                long deadline = Environment.TickCount64 + HandshakeTimeoutMs;
+                while (sessionKey == null)
+                {
+                    long remain = deadline - Environment.TickCount64;
+                    var raw = remain > 0 ? TakeNotification((int)remain) : null;
+                    if (raw == null)
+                        throw new TimeoutException(Invariant($"Govee handshake: no session-key reply within {HandshakeTimeoutMs} ms"));
+                    echoes.Add(ToHex(raw));
+                    sessionKey = GoveeCrypto.ParseSessionKey(raw);
+                }
+
+                var confirm = GoveeCrypto.BuildHandshakeRequest(GoveeCrypto.StepConfirm);
+                echoes.Add(ToHex(confirm));
+                WritePacket(confirm);
+                long ackDeadline = Environment.TickCount64 + HandshakeConfirmTimeoutMs;
+                while (Environment.TickCount64 < ackDeadline)
+                {
+                    var raw = TakeNotification((int)(ackDeadline - Environment.TickCount64));
+                    if (raw == null) break;
+                    echoes.Add(ToHex(raw));
+                    if (GoveeCrypto.IsConfirmAck(raw)) break;
+                }
+
+                _handshakeEchoes = echoes;
+                _echoFilterUntilTicks = Environment.TickCount64 + EchoFilterWindowMs;
+                Volatile.Write(ref _cipher, new GoveeCrypto.FrameCipher(sessionKey));
+            }
+            finally
+            {
+                _handshakePending = false;
+            }
+        }
+
+        // The next queued notification, or null when the timeout passes.
+        // Only the handshake consumes the queue; see OnReadValueChanged.
+        private byte[] TakeNotification(int timeoutMs)
+        {
+            long deadline = Environment.TickCount64 + timeoutMs;
+            while (!_cts.IsCancellationRequested)
+            {
+                lock (_rxLock) { if (_rxQueue.Count > 0) return _rxQueue.Dequeue(); }
+                long remain = deadline - Environment.TickCount64;
+                if (remain <= 0) return null;
+                _rxSignal.Reset();
+                lock (_rxLock) { if (_rxQueue.Count > 0) return _rxQueue.Dequeue(); }
+                _rxSignal.Wait((int)Math.Min(remain, 500), _cts.Token);
+            }
+            return null;
+        }
+
+        // Forgets the negotiated session (key, cipher, echo filter). The
+        // next connection handshakes afresh.
+        private void ClearSession()
+        {
+            Volatile.Write(ref _cipher, null);
+            _handshakeEchoes = null;
+            _echoFilterUntilTicks = 0;
         }
 
         // Reads the encryption-marker characteristic (…2b12) when the lamp
@@ -303,12 +441,36 @@ namespace Service
             return new string(chars);
         }
 
-        // Lamp replies (handshake answers, query answers, confirmations)
-        // arrive as notifications on the read characteristic. This build
-        // drains and counts them; the count is exposed in the status.
+        // Lamp replies (handshake answers, query answers, command acks, the
+        // heartbeat echo) arrive as notifications on the read characteristic.
+        // They are counted (the count is exposed in the status); during the
+        // handshake they are also queued raw for RunHandshake to consume,
+        // and on an encrypted session they are decrypted and drained here —
+        // the per-command acks need no other handling at this driver's
+        // fire-and-forget write rate.
         private void OnReadValueChanged(object sender, ValueChangedEventArgs e)
         {
             Interlocked.Increment(ref _notifications);
+            byte[] raw = e?.Value;
+            if (raw == null || raw.Length == 0) return;
+            if (_handshakePending)
+            {
+                lock (_rxLock)
+                {
+                    while (_rxQueue.Count >= MaxQueuedNotifications) _rxQueue.Dequeue();
+                    _rxQueue.Enqueue((byte[])raw.Clone());
+                }
+                _rxSignal.Set();
+                return;
+            }
+            var cipher = Volatile.Read(ref _cipher);
+            if (cipher != null)
+            {
+                var echoes = _handshakeEchoes;
+                if (echoes != null && Environment.TickCount64 < _echoFilterUntilTicks && echoes.Contains(ToHex(raw)))
+                    return;   // a retransmitted handshake reply: noise under the session key
+                try { cipher.Decrypt(raw); } catch { }
+            }
         }
 
         private void DetachRead()
@@ -381,6 +543,17 @@ namespace Service
             _wake.Set();
         }
 
+        // A control frame, encrypted under the session key when the session
+        // is encrypted (Power/Brightness/colour/heartbeat after the
+        // handshake); the plaintext session sends it as-is.
+        private void WriteSessionFrame(byte[] plain)
+        {
+            var cipher = Volatile.Read(ref _cipher);
+            WritePacket(cipher != null ? cipher.Encrypt(plain) : plain);
+        }
+
+        // One raw GATT write, exactly as given (handshake requests, and the
+        // plaintext session's frames via WriteSessionFrame).
         private void WritePacket(byte[] packet)
         {
             var client = Volatile.Read(ref _client) ?? throw new ObjectDisposedException("govee client");
@@ -414,6 +587,7 @@ namespace Service
         {
             var client = Interlocked.Exchange(ref _client, null);
             _write = null;
+            ClearSession();
             DetachRead();
             if (client == null) return;
             try { client.ConnectionStateChanged -= OnConnectionStateChanged; } catch { }
