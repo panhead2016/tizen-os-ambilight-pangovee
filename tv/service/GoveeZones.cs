@@ -101,16 +101,26 @@ namespace Service
     //
     //   * Delta: a segment is planned only when its target differs from
     //     the colour last committed for it by more than the tolerance on
-    //     some channel (or it was never sent). The capture's block means
-    //     jitter by a few counts on a still picture; a tolerance of 16
-    //     (~6% of full scale) sits above that noise and below what a
-    //     backlight glow makes visible, so a still scene sends nothing
-    //     and a real change sends at once.
+    //     some channel (or it was never sent). The tolerance is 5
+    //     (~2% of full scale). v1.8.0 shipped 16 (~6%): on Dalton's TV a
+    //     smooth hue sweep then moved each segment in coarse >16-count
+    //     steps a few times a second, and the strip visibly trailed and
+    //     stepped behind the picture ("horrible lag", v1.8.2 log). The
+    //     capture's block means jitter by only a few counts on a still
+    //     picture (a few counts peak-to-peak, under the tolerance), so
+    //     5 still sits above the noise floor — a still scene settles to
+    //     near-zero writes — while a sweep crosses 5 counts early and
+    //     often, so each segment streams near-continuously instead of
+    //     lurching. v1.9.0 spends the writes on smoothness on purpose:
+    //     the write stall proved load-independent across three write
+    //     profiles (see GOVEE_NOTES), so rationing bought no stability.
     //   * Grouping: planned segments whose targets lie within the same
     //     tolerance of a group's first member share one frame (the
     //     member's colour is the representative; every member's lamp
-    //     error stays within the tolerance). A smooth gradient around
-    //     the strip is typically 1–4 groups, not 14 frames.
+    //     error stays within the tolerance). At the v1.9.0 tolerance a
+    //     smooth gradient around the strip is a handful of groups per
+    //     tick, not 14 frames — and a full-screen colour change is
+    //     still exactly one frame.
     //   * Full refresh: every FullRefreshMs the whole strip is replanned
     //     regardless of deltas. The writes are without response — a frame
     //     the stack drops leaves no trace — and the lamp can be poked
@@ -127,7 +137,7 @@ namespace Service
     // next connect, so a partial plan never survives into a new session.
     sealed class GoveeZonePlanner
     {
-        public const int ColourTolerance = 16;
+        public const int ColourTolerance = 5;
         public const int FullRefreshMs = 5000;
 
         private readonly int _segmentCount;
