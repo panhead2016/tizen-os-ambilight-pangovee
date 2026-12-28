@@ -149,10 +149,13 @@ export function hyperHdrRow(link: ServiceLink): Row {
   return { title, detail: h.lastError ? `${h.endpoint} · ${h.lastError}` : h.endpoint, value: 'Not connected', tone: 'bad' };
 }
 
+/** A Govee outage younger than this is a reconnect in flight, not an error (see goveeRow). */
+const GOVEE_RECONNECT_GRACE_MS = 30000;
+
 /**
- * The Govee BLE output's one-line state, shared by Outputs and Diagnostics. The output is
- * configured in the package file (res/ambilight.json), so there is no switch anywhere: this
- * only reports. A service older than 1.6.0 has no govee section at all.
+ * The Govee BLE output's one-line state, shared by Home, Outputs and Diagnostics. The
+ * output is configured in the package file (res/ambilight.json), so there is no switch
+ * anywhere: this only reports. A service older than 1.6.0 has no govee section at all.
  */
 export function goveeRow(link: ServiceLink): Row {
   const title = 'Govee backlight';
@@ -163,14 +166,30 @@ export function goveeRow(link: ServiceLink): Row {
   const session = g.session === 'aes_rc4_psk' ? 'Encrypted session' : 'Plaintext session';
   const name = g.deviceName ?? g.target;
   if (g.connected) return { title, detail: `${name} · ${session}`, value: 'Connected', tone: 'ok' };
+  // The session self-heals: a stalled write drops it and the service
+  // reconnects within seconds, so a fresh outage is a reconnect in flight
+  // (amber), not a failure — presenting every blip as a red Error made the
+  // app cry error constantly while the system was working. Only an outage
+  // that persists past the grace escalates to Error, with the error text.
+  // stateSince (epoch ms, service 1.8.1+) says when the state last
+  // changed; a service without it gets the pre-1.8.1 behaviour — an error
+  // shows as Error at once.
+  const since = typeof g.stateSince === 'number' ? g.stateSince : null;
+  const freshOutage = since != null && Date.now() - since < GOVEE_RECONNECT_GRACE_MS;
   // A recorded error outranks the bare not-connected state (the HyperHDR
   // row's order): the value says Error and the detail carries the error
   // text, on every surface this row feeds — Home's pill, the Outputs card
   // and Diagnostics. (v1.7.0 buried the error in the detail of a plain
   // "Not connected", and a failure before any address was known fell
   // through to "Searching".)
-  if (g.lastError) return { title, detail: `${name} · ${g.lastError}`, value: 'Error', tone: 'bad' };
-  if (g.deviceAddress) return { title, detail: `${name} · ${session}`, value: 'Not connected', tone: 'bad' };
+  if (g.lastError) {
+    if (freshOutage) return { title, detail: `${name} · ${session}`, value: 'Reconnecting', tone: 'warn' };
+    return { title, detail: `${name} · ${g.lastError}`, value: 'Error', tone: 'bad' };
+  }
+  if (g.deviceAddress) {
+    if (freshOutage) return { title, detail: `${name} · ${session}`, value: 'Reconnecting', tone: 'warn' };
+    return { title, detail: `${name} · ${session}`, value: 'Not connected', tone: 'bad' };
+  }
   return { title, detail: `Searching for ${g.target} · ${session}`, value: 'Searching', tone: 'warn' };
 }
 
