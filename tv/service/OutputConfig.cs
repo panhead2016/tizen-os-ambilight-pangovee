@@ -12,7 +12,7 @@ namespace Service
     // res/ambilight.json, see LoadEffective).
     enum OutputSource { Package, Saved }
 
-    // Output settings (ESP32 on/off, HyperHDR target).
+    // Output settings (ESP32 on/off, HyperHDR target, Govee BLE target).
     //
     //   - res/ambilight.json, bundled into the package (Load / Parse): lenient. A missing file
     //     means the defaults below — ESP32 only, the behaviour before outputs became
@@ -25,14 +25,15 @@ namespace Service
     // every section and key except hyperhdr.priority and hyperhdr.fullFrame (added in 1.6.0: saved
     // files and launchers from before don't have it). It holds only what set-outputs sets
     // (esp32.enabled, hyperhdr.enabled / host / port / priority / fullFrame); everything else, like the
-    // HyperHDR image size, always comes from res/ambilight.json, so a newer package's values
-    // apply even after set-outputs. Saved files from older versions also carry
+    // HyperHDR image size and the whole govee section, always comes from res/ambilight.json, so a
+    // newer package's values apply even after set-outputs. Saved files from older versions also carry
     // hyperhdr.imageWidth / imageHeight: those keys are accepted and ignored.
     // Tizen-independent, so it is unit-tested in CI.
     sealed class OutputConfig
     {
         public bool Esp32Enabled { get; private set; } = true;
         public HyperHdrSettings HyperHdr { get; private set; } = new HyperHdrSettings();
+        public GoveeSettings Govee { get; private set; } = new GoveeSettings();
         public List<string> Warnings { get; } = new List<string>();
         public OutputSource Source { get; private set; } = OutputSource.Package;
 
@@ -67,7 +68,7 @@ namespace Service
             string problem;
             try
             {
-                string error = ParseStrict(File.ReadAllText(savedPath), true, package.HyperHdr, out var saved);
+                string error = ParseStrict(File.ReadAllText(savedPath), true, package.HyperHdr, package.Govee, out var saved);
                 if (error == null)
                 {
                     saved.Warnings.AddRange(package._imageSizeWarnings);
@@ -118,6 +119,9 @@ namespace Service
 
                 if (root.TryGetProperty("hyperhdr", out var hyper))
                     cfg.HyperHdr = HyperHdrSettings.Parse(hyper, cfg.Warnings, cfg._imageSizeWarnings);
+
+                if (root.TryGetProperty("govee", out var govee))
+                    cfg.Govee = GoveeSettings.Parse(govee, cfg.Warnings);
             }
             return cfg;
         }
@@ -128,12 +132,17 @@ namespace Service
         // The HyperHDR image size isn't part of the command: it is kept from imageSizeOf (the
         // settings in effect), or the default without one.
         public static string ParseCommand(string json, HyperHdrSettings imageSizeOf, out OutputConfig cfg) =>
-            ParseStrict(json, false, imageSizeOf, out cfg);
+            ParseStrict(json, false, imageSizeOf, null, out cfg);
+
+        // set-outputs doesn't carry the govee section either: it is kept from preserveGovee (the
+        // settings in effect), like the HyperHDR image size.
+        public static string ParseCommand(string json, HyperHdrSettings imageSizeOf, GoveeSettings preserveGovee, out OutputConfig cfg) =>
+            ParseStrict(json, false, imageSizeOf, preserveGovee, out cfg);
 
         // Strict parse (see the class comment); the image size is taken from imageSizeOf, or the
-        // default without one. savedFile also accepts, and ignores, the image size keys that
-        // older versions saved.
-        private static string ParseStrict(string json, bool savedFile, HyperHdrSettings imageSizeOf, out OutputConfig cfg)
+        // default without one, and the govee settings from preserveGovee. savedFile also accepts,
+        // and ignores, the image size keys that older versions saved.
+        private static string ParseStrict(string json, bool savedFile, HyperHdrSettings imageSizeOf, GoveeSettings preserveGovee, out OutputConfig cfg)
         {
             cfg = null;
             JsonDocument doc;
@@ -142,6 +151,7 @@ namespace Service
 
             var errors = new List<string>();
             var result = new OutputConfig { Source = OutputSource.Saved };
+            if (preserveGovee != null) result.Govee = preserveGovee.Copy();
             using (doc)
             {
                 var root = doc.RootElement;
@@ -192,8 +202,8 @@ namespace Service
         // Writes the settings for LoadEffective (SettingsFile.WriteAtomic: never half a file).
         public void Save(string path) => SettingsFile.WriteAtomic(path, StatusJson.Build(WriteSaved));
 
-        // The saved file: only the set-outputs keys. The rest (the HyperHDR image size) is read
-        // from res/ambilight.json at every start.
+        // The saved file: only the set-outputs keys. The rest (the HyperHDR image size and the
+        // govee section) is read from res/ambilight.json at every start.
         private void WriteSaved(Utf8JsonWriter w)
         {
             w.WriteStartObject();
@@ -248,6 +258,15 @@ namespace Service
             return fallback;
         }
 
+        internal static string GetString(JsonElement obj, string name, string fallback, string section, List<string> warnings, ref bool valid)
+        {
+            if (!obj.TryGetProperty(name, out var v)) return fallback;
+            if (v.ValueKind == JsonValueKind.String) return v.GetString().Trim();
+            warnings.Add($"{section}.{name} must be a string");
+            valid = false;
+            return fallback;
+        }
+
         // ------------------------------------------------------------------ strict helpers
 
         private static bool Section(JsonElement root, string name, List<string> errors, out JsonElement section)
@@ -293,6 +312,65 @@ namespace Service
             if (v.ValueKind == JsonValueKind.Number && v.TryGetInt32(out int n) && n >= min && n <= max) return n;
             errors.Add(Invariant($"hyperhdr.{name} must be an integer {min}..{max}"));
             return fallback ?? 0;
+        }
+    }
+
+    sealed class GoveeSettings
+    {
+        public bool Enabled { get; internal set; }
+        // The lamp is found by the prefix of its advertised BLE name (a real
+        // unit appends a suffix, e.g. "Govee_H6098_1A2B"). H6098 is Dalton's
+        // confirmed model; the prefix is config because the reference project
+        // does not list H6098 (see GOVEE_NOTES.md).
+        public string NamePrefix { get; internal set; } = "Govee_H6098";
+        // A BLE address ("AA:BB:CC:DD:EE:FF") pins the lamp and skips the scan.
+        public string Address { get; internal set; } = "";
+        // Master brightness sent once per connection, as a cap: the colour
+        // frames themselves are not scaled.
+        public int Brightness { get; internal set; } = 100;
+        // Segments covered by the whole-strip colour mask. 14 is the H6097 /
+        // H6099 family value from ha-govee-led-ble, NOT a verified H6098
+        // parameter — it is config precisely so it can be corrected.
+        public int SegmentCount { get; internal set; } = 14;
+
+        public bool SameAs(GoveeSettings other) =>
+            other != null && Enabled == other.Enabled && NamePrefix == other.NamePrefix
+            && Address == other.Address && Brightness == other.Brightness && SegmentCount == other.SegmentCount;
+
+        internal GoveeSettings Copy() => new GoveeSettings
+        {
+            Enabled = Enabled,
+            NamePrefix = NamePrefix,
+            Address = Address,
+            Brightness = Brightness,
+            SegmentCount = SegmentCount,
+        };
+
+        // Lenient parse of res/ambilight.json's govee section.
+        internal static GoveeSettings Parse(JsonElement obj, List<string> warnings)
+        {
+            var s = new GoveeSettings();
+            if (obj.ValueKind != JsonValueKind.Object)
+            {
+                warnings.Add("govee must be an object — Govee output disabled");
+                return s;
+            }
+
+            bool valid = true;
+            bool enabled = OutputConfig.GetBool(obj, "enabled", false, "govee", warnings);
+            s.NamePrefix = OutputConfig.GetString(obj, "namePrefix", s.NamePrefix, "govee", warnings, ref valid);
+            s.Address = OutputConfig.GetString(obj, "address", s.Address, "govee", warnings, ref valid);
+            s.Brightness = OutputConfig.GetInt(obj, "brightness", s.Brightness, 0, 100, "govee", warnings, ref valid);
+            s.SegmentCount = OutputConfig.GetInt(obj, "segmentCount", s.SegmentCount, 1, GoveeProtocol.MaxSegmentsInColourMask, "govee", warnings, ref valid);
+
+            if (enabled && string.IsNullOrEmpty(s.Address) && string.IsNullOrEmpty(s.NamePrefix))
+            {
+                warnings.Add("govee.enabled is true but govee.address and govee.namePrefix are both empty");
+                valid = false;
+            }
+            s.Enabled = enabled && valid;
+            if (enabled && !valid) warnings.Add("Govee output disabled because of the errors above");
+            return s;
         }
     }
 
