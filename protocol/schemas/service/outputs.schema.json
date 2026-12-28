@@ -2,61 +2,27 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://raw.githubusercontent.com/exzos28/tizen-os-ambilight/main/protocol/schemas/service/outputs.schema.json",
   "title": "ServiceOutputs",
-  "description": "Which outputs the service streams to: the JSON carried as a string in the `outputs` value of the `set-outputs` command (see command-request.schema.json). The service rejects the whole command (ok: false) if anything is invalid; otherwise it applies the settings right away and saves them, so they replace res/ambilight.json from the next start on. The HyperHDR image size isn't part of it and stays as it was.",
+  "description": "The Govee panel settings: the JSON carried as a string in the `outputs` value of the `set-outputs` command (see command-request.schema.json). The service rejects the whole command (ok: false) if anything is invalid; otherwise it applies the settings right away and saves them, so they replace res/ambilight.json's panel values from the next start on. The section is optional: a command without it changes nothing (older launchers). The lamp's identity settings (advertised-name prefix, BLE address, segment count, session encryption) are not part of it and always come from res/ambilight.json.",
   "type": "object",
   "additionalProperties": false,
-  "required": ["esp32", "hyperhdr"],
   "properties": {
-    "esp32": { "$ref": "#/$defs/Esp32OutputSettings" },
-    "hyperhdr": { "$ref": "#/$defs/HyperHdrOutputSettings" }
+    "govee": { "$ref": "#/$defs/GoveeOutputSettings" }
   },
   "$defs": {
-    "Esp32OutputSettings": {
-      "title": "Esp32OutputSettings",
-      "description": "UDP output to the ESP32 controllers found by discovery. Discovery itself keeps running when this is off (it also finds tools/server.py for the event log).",
+    "GoveeOutputSettings": {
+      "title": "GoveeOutputSettings",
+      "description": "The Govee panel: the six user-facing settings of the BLE output to a Govee TV backlight. All six are required when the section is present. Brightness, satBoost and subtitleFilter apply live; enabled, zoneStart and zoneFlip reconnect the lamp.",
       "type": "object",
       "additionalProperties": false,
-      "required": ["enabled"],
+      "required": ["enabled", "brightness", "satBoost", "subtitleFilter", "zoneStart", "zoneFlip"],
       "properties": {
-        "enabled": { "type": "boolean", "description": "Stream to the discovered controllers." }
+        "enabled": { "type": "boolean", "description": "Drive the Govee backlight. Off stops the output and its BLE session; on resumes it." },
+        "brightness": { "type": "integer", "minimum": 0, "maximum": 100, "default": 100, "description": "Master brightness (percent), sent per connection and live on change; the colour frames themselves are not scaled." },
+        "satBoost": { "type": "number", "minimum": 1.0, "maximum": 3.0, "default": 1.4, "description": "Saturation finish factor (GoveeColour): 1.0 is a true off, 1.4 the default, up to 3.0. Applies live." },
+        "subtitleFilter": { "type": "boolean", "default": true, "description": "Hold the bottom capture samples through subtitle flashes in dark scenes. Applies live." },
+        "zoneStart": { "type": "integer", "minimum": 0, "maximum": 13, "default": 11, "description": "Capture-walk position (clockwise from the top-left corner) of segment 0; 11 is the bottom-left corner. Reconnects the lamp." },
+        "zoneFlip": { "type": "boolean", "default": false, "description": "Mirror the segment walk, for a strip installed the other way round. Reconnects the lamp." }
       }
-    },
-    "HyperHdrOutputSettings": {
-      "title": "HyperHdrOutputSettings",
-      "description": "TCP output to a HyperHDR server's FlatBuffers input.",
-      "type": "object",
-      "additionalProperties": false,
-      "required": ["enabled", "host", "port"],
-      "properties": {
-        "enabled": { "type": "boolean", "description": "Stream to HyperHDR." },
-        "host": { "$ref": "#/$defs/hyperhdrHost" },
-        "port": { "$ref": "#/$defs/hyperhdrPort" },
-        "priority": { "$ref": "#/$defs/hyperhdrPriority" },
-        "fullFrame": { "$ref": "#/$defs/hyperhdrFullFrame" }
-      }
-    },
-    "hyperhdrHost": {
-      "type": "string",
-      "description": "IP address or host name of the HyperHDR machine; surrounding spaces are ignored, and the characters on-screen keyboards type in place of the dot (`,`, the Arabic comma `،`, the full-width and ideographic stops) are read as `.`. Then only ASCII letters, digits, `.`, `-`, `_` and `:` may remain. Must not be empty while `enabled` is true (not expressible in the schema; the service checks both)."
-    },
-    "hyperhdrPort": {
-      "type": "integer",
-      "minimum": 1,
-      "maximum": 65535,
-      "default": 19400,
-      "description": "HyperHDR's Flatbuffers server port."
-    },
-    "hyperhdrFullFrame": {
-      "type": "boolean",
-      "default": false,
-      "description": "Send HyperHDR the video's whole frame, downsampled to 160×90, instead of the image made from the 14 edge samples, whenever the TV's video capture has a picture (experimental, since 1.6.0). The video capture then runs all the time HyperHDR is connected (more CPU); menus, this app and protected video fall back to the edges. ESP32 controllers always get the edges."
-    },
-    "hyperhdrPriority": {
-      "type": "integer",
-      "minimum": 50,
-      "maximum": 250,
-      "default": 150,
-      "description": "HyperHDR shows the source with the lowest number; its own grabbers use 240/245."
     }
   }
 }
