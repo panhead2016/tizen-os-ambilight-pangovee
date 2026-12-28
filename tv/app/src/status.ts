@@ -163,7 +163,14 @@ export function goveeRow(link: ServiceLink): Row {
   const session = g.session === 'aes_rc4_psk' ? 'Encrypted session' : 'Plaintext session';
   const name = g.deviceName ?? g.target;
   if (g.connected) return { title, detail: `${name} · ${session}`, value: 'Connected', tone: 'ok' };
-  if (g.deviceAddress) return { title, detail: g.lastError ? `${name} · ${g.lastError}` : `${name} · ${session}`, value: 'Not connected', tone: 'bad' };
+  // A recorded error outranks the bare not-connected state (the HyperHDR
+  // row's order): the value says Error and the detail carries the error
+  // text, on every surface this row feeds — Home's pill, the Outputs card
+  // and Diagnostics. (v1.7.0 buried the error in the detail of a plain
+  // "Not connected", and a failure before any address was known fell
+  // through to "Searching".)
+  if (g.lastError) return { title, detail: `${name} · ${g.lastError}`, value: 'Error', tone: 'bad' };
+  if (g.deviceAddress) return { title, detail: `${name} · ${session}`, value: 'Not connected', tone: 'bad' };
   return { title, detail: `Searching for ${g.target} · ${session}`, value: 'Searching', tone: 'warn' };
 }
 
