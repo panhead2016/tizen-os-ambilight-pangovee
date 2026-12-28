@@ -1797,3 +1797,20 @@ Local validation before pushing: API6 check build 0 warnings /
 0 errors (warnaserror), full suite ALL TESTS PASSED, protocol
 check clean, `sync-versions --check` clean. The TV app is
 untouched.
+
+Shipped: pushed as five commits — `GoveeBleOutput.cs` at
+`5d35d536`, the version sync (`config.xml` `918d83b1`,
+`tizen-manifest.xml` `1a2941ff`, package.json "release: v1.10.1"
+at `d8106578`), then this section's notes commit at `85611740`;
+`GoveeBleOutput.cs` (65,212 bytes) and this file verified
+byte-exact on read-back. Build run
+https://github.com/panhead2016/tizen-os-ambilight-pangovee/actions/runs/52259047568
+— conclusion **success**. Default `tv-package` artifact:
+`ambilight-tv-v1.10.1.wgt`, 297,513 bytes, SHA-256
+`8992d08a90185f2ff23afa5695d6fe7c9bba50beed6e3cd7e735f55ed3fcb4f5`
+(matched the artifact's own SHA256SUMS-tv.txt), saved to the
+goal's `files/` folder. Next step is Dalton's: install v1.10.1
+(restarts the service), log receiver running, sweeping-colour
+test video — then read the first minute for a wedge storm that
+should no longer exist, the `GoveeStatus` write figures, and the
+tracking by eye.
