@@ -1,13 +1,11 @@
 import type { JSX } from 'preact';
-import { ChipIcon, HomeIcon, type IconProps, LayoutIcon, Logo, PictureIcon, PulseIcon } from '@ambilight/ui';
+import { ChipIcon, HomeIcon, type IconProps, Logo, PulseIcon } from '@ambilight/ui';
 
-export type ScreenId = 'home' | 'picture' | 'layout' | 'outputs' | 'diagnostics';
+export type ScreenId = 'home' | 'outputs' | 'diagnostics';
 
 export const RAIL: { id: ScreenId; label: string; icon: (p: IconProps) => JSX.Element }[] = [
   { id: 'home', label: 'Home', icon: HomeIcon },
-  { id: 'picture', label: 'Picture', icon: PictureIcon },
-  { id: 'layout', label: 'Strip layout', icon: LayoutIcon },
-  { id: 'outputs', label: 'Outputs', icon: ChipIcon },
+  { id: 'outputs', label: 'Govee', icon: ChipIcon },
   { id: 'diagnostics', label: 'Diagnostics', icon: PulseIcon },
 ];
 
@@ -38,7 +36,7 @@ export function Rail({ current, focused, problems, version }: Props) {
           </div>
         ))}
       </div>
-      <p class="rail-note">Starts with the TV. Settings live on the controller, so the phone app shows the same values.</p>
+      <p class="rail-note">Starts with the TV. The Govee panel settings are saved on the TV.</p>
     </nav>
   );
 }
