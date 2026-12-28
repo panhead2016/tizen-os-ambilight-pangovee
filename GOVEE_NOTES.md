@@ -1518,3 +1518,17 @@ its cost is unchanged (~1.5 s + reconnect, kind-tagged in the log).
 If the strip now flickers on still scenes, the tolerance is under
 the capture's real jitter and the number to revisit is 5, upward by
 a count or two — the log's still-scene send rate will say so.
+
+Shipped: pushed as seven commits ending at `53208ce6` (package.json
+"release: v1.9.0" at `3de852ad`); `GoveeBleOutput.cs` (47,724 bytes),
+`GoveeZones.cs` (11,483 bytes) and GOVEE_NOTES.md verified byte-exact
+on read-back. Build run
+https://github.com/panhead2016/tizen-os-ambilight-pangovee/actions/runs/52255230028
+— conclusion **success**. Default `tv-package` artifact:
+`ambilight-tv-v1.9.0.wgt`, 294,869 bytes, SHA-256
+`b8256386c45a800197aa81894771cec6428acfb10da883cc2bb71099ee268c19`
+(matched the artifact's own SHA256SUMS-tv.txt), saved to the goal's
+`files/` folder. Next step is Dalton's: install v1.9.0 (restarts the
+service), log receiver running, sweeping-colour test video — then
+read the `GoveeStatus` frame-rate against v1.8.2's ~1.3–1.7/s and
+judge the tracking by eye.
