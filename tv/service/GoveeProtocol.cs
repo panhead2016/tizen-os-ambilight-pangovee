@@ -18,6 +18,10 @@ namespace Service
         public const string ReadUuid = "00010203-0405-0607-0809-0a0b0c0d2b10";
         public const string EncryptionUuid = "00010203-0405-0607-0809-0a0b0c0d2b12";
 
+        // Client Characteristic Configuration descriptor — writing {0x01, 0x00}
+        // to it subscribes to notifications on the read characteristic.
+        public const string CccdUuid = "00002902-0000-1000-8000-00805f9b34fb";
+
         public const int FrameSize = 20;
         public const int MaxSegmentsInColourMask = 56;   // seven mask bytes in a static-colour frame
 
@@ -80,6 +84,93 @@ namespace Service
             for (int i = 0; i < FrameSize - 1; i++) checksum ^= frame[i];
             frame[FrameSize - 1] = checksum;
             return frame;
+        }
+    }
+
+    // The session format a lamp declares through its encryption-marker
+    // characteristic (…2b12), classified the way the reference's
+    // parse_marker classifies it (protocol/encryption.py, against
+    // protocol/blocks/encryption.ksy; vectors in
+    // tests/protocol/test_encryption.py of the reference repo).
+    enum GoveeMarkerSession
+    {
+        Plaintext,   // empty marker, unrecognised format, or version 0
+        V1,
+        V2,
+        Invalid,     // a recognised format too short to hold its fields
+    }
+
+    readonly struct GoveeMarker
+    {
+        public GoveeMarkerSession Session { get; }
+        public int Version { get; }    // raw version byte of a recognised marker; 0 otherwise
+        public bool? Flag { get; }     // with_protocol_id markers only: version > plaintext
+
+        public GoveeMarker(GoveeMarkerSession session, int version, bool? flag)
+        {
+            Session = session;
+            Version = version;
+            Flag = flag;
+        }
+
+        public string Label
+        {
+            get
+            {
+                switch (Session)
+                {
+                    case GoveeMarkerSession.V1: return "v1";
+                    case GoveeMarkerSession.V2: return "v2";
+                    case GoveeMarkerSession.Invalid: return "invalid";
+                    default: return "plaintext-v0";
+                }
+            }
+        }
+    }
+
+    static class GoveeMarkerParser
+    {
+        // Port of parse_marker (protocol/encryption.py). The marker is
+        // [format][body…]: format 1 (version_only) is [1][version][tail…],
+        // format 2 (with_protocol_id) is
+        // [2][version][fast_connect][protocol_type u16be][protocol_code][tail…].
+        // Any other format byte matches no case in the schema's switch, so the
+        // body stays unparsed bytes and the marker declares plaintext — the
+        // same outcome as an empty marker. A recognised format too short for
+        // its fixed fields is refused (Invalid here; the reference raises
+        // INVALID_MARKER). parse_marker returns the raw version byte for
+        // versions it does not know; the session classification below only
+        // distinguishes plaintext / v1 / v2, so an unknown version is reported
+        // as plaintext with its raw value preserved in GoveeMarker.Version.
+        public static GoveeMarker ParseMarker(byte[] data)
+        {
+            if (data == null || data.Length == 0)
+                return new GoveeMarker(GoveeMarkerSession.Plaintext, 0, null);
+
+            int format = data[0];
+            if (format != 1 && format != 2)
+                return new GoveeMarker(GoveeMarkerSession.Plaintext, 0, null);
+
+            int version;
+            bool? flag = null;
+            if (format == 1)
+            {
+                if (data.Length < 2)
+                    return new GoveeMarker(GoveeMarkerSession.Invalid, 0, null);
+                version = data[1];
+            }
+            else
+            {
+                if (data.Length < 6)
+                    return new GoveeMarker(GoveeMarkerSession.Invalid, 0, null);
+                version = data[1];
+                flag = version > 0;
+            }
+
+            var session = version == 1 ? GoveeMarkerSession.V1
+                        : version == 2 ? GoveeMarkerSession.V2
+                        : GoveeMarkerSession.Plaintext;
+            return new GoveeMarker(session, version, flag);
         }
     }
 }
