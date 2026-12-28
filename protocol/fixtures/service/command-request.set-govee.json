@@ -1,0 +1,6 @@
+{
+  "request": "command",
+  "command": "set-govee",
+  "govee": "{\"mode\":\"calibration\"}",
+  "id": "11"
+}
