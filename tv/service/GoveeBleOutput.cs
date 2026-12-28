@@ -92,17 +92,27 @@ namespace Service
         private const int SlowWriteLogMs = 1000;
         private const int WatchdogIntervalMs = 1000;
         private const int StatusLogIntervalMs = 30000;
-        // The writer's in-flight budget (v1.10.0): at most this many GATT
-        // write tasks outstanding at once. A typical zone tick plans 3–6
-        // groups, so 4 lets a whole typical tick be in the stack's hands
-        // at once — the strip then trails the newest plan by about one
-        // write latency (~140 ms measured arithmetically on v1.7.1's
-        // serial path; v1.10.0's GoveeStatus latency stats replace that
-        // arithmetic with a measurement) instead of a full tick drain.
-        // The cap bounds the blast radius of a wedge: at most 4 tasks
-        // are ever abandoned to a teardown, and the writer issues
-        // nothing more until one completes, so tasks cannot accumulate.
-        private const int MaxWritesInFlight = 4;
+        // The writer's in-flight budget: at most this many GATT write
+        // tasks outstanding at once. v1.10.0 shipped 4, on the reasoning
+        // that a typical zone tick plans 3–6 groups and 4 would put a
+        // whole tick in the stack's hands at once. The TV test falsified
+        // the assumption that made 4 safe (see TryIssue): overlapped
+        // WriteValueAsync calls on the same characteristic interfere on
+        // this stack — the v1.10.0 session wedged five colour writes in
+        // its first ~70 s (drops at 02:36:40/51/55 and 02:37:31/49 CST,
+        // each healed by a ~2 s reconnect), against the serial builds'
+        // ~1 wedge/min. Since v1.10.1 the budget is 1: a write is always
+        // the only one outstanding for the characteristic, so writes
+        // cannot overlap. The throughput cost is provably nil —
+        // v1.10.0's telemetry measured the real distribution
+        // (writeAvgMs=3; max 192 ms in the busiest window, 24/48 ms
+        // after), so with the 25 ms pacing floor a serial writer still
+        // issues ~35 writes/s, far above the zone planner's needs; the
+        // speed the overlap was bought for was never needed. The budget
+        // still bounds the blast radius of a wedge: at most 1 task is
+        // ever abandoned to a teardown, and the writer issues nothing
+        // more until it completes, so tasks cannot accumulate.
+        private const int MaxWritesInFlight = 1;
         // How often the writer wakes to reap completions, check the
         // wedge bound and notice a due heartbeat / full refresh when
         // nothing else woke it first. Bounds the wedge-detection delay
@@ -518,8 +528,9 @@ namespace Service
         // newest desired state is taken; a due heartbeat goes before
         // colour (it must never queue behind a colour drain — the lamp
         // drops a link with no write for ~10 s, and with completions at
-        // ~140 ms a heartbeat waits at most for one in-flight slot, two
-        // orders of magnitude inside that patience); the session's
+        // ~3 ms on average (v1.10.0's measured distribution) a heartbeat
+        // waits at most for the one in-flight write, three orders of
+        // magnitude inside that patience); the session's
         // one-shots precede colour; then ONE colour group is planned
         // from the newest state and issued, and the pass loops to plan
         // the next group from whatever state is newest by then. That
@@ -614,12 +625,14 @@ namespace Service
         // The characteristic's Value is set immediately before the
         // WriteValueAsync call that consumes it; the Tizen API takes the
         // characteristic (not a byte array), so the value must be read
-        // by the stack during the call — the design assumes each call
-        // snapshots the value it is handed. That assumption is the one
-        // thing only the TV test can prove for concurrent in-flight
-        // writes (the serial path never overlapped them); if segments
-        // ever show each other's colours, MaxWritesInFlight = 1 removes
-        // the overlap without changing anything else.
+        // by the stack during the call. v1.10.0 assumed each call
+        // snapshots the value it is handed and ran up to 4 writes
+        // concurrently; the TV test answered otherwise — overlapped
+        // writes on this characteristic interfere and some never
+        // complete (five wedged colour writes in the v1.10.0 session's
+        // first ~70 s). Since v1.10.1 MaxWritesInFlight = 1: a write is
+        // always the only one in flight, so the snapshot question never
+        // arises and no write can be stranded by a sibling.
         private bool TryIssue(WriterSession session, byte[] plain, string kind)
         {
             long now = Environment.TickCount64;
