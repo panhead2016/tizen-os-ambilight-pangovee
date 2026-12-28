@@ -31,6 +31,7 @@ namespace Service
             GoveeWatchdogTests();
             GoveeZonesTests();
             GoveePaintTests();
+            GoveeColourTests();
             GoveeWriterTests();
             ConfigTests();
             CommandConfigTests();
