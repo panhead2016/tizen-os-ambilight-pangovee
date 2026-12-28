@@ -2,7 +2,7 @@
 // problem banner and the header pill. Same verdicts as the old launcher's status panel.
 
 import { type Controller, unreachable } from './controllers';
-import { type CaptureStatus, type Esp32OutputStatus, type HyperHdrOutputStatus, LedMode, type ServiceStatus } from '@ambilight/protocol';
+import { type CaptureStatus, type Esp32OutputStatus, type GoveeOutputStatus, type HyperHdrOutputStatus, LedMode, type ServiceStatus } from '@ambilight/protocol';
 import type { ServiceLink } from './data';
 
 export type Tone = 'ok' | 'warn' | 'bad' | 'off';
@@ -147,6 +147,24 @@ export function hyperHdrRow(link: ServiceLink): Row {
   if (h.connected && h.replies > 0) return { title, detail: h.endpoint, value: 'Connected', tone: 'ok' };
   if (h.connected) return { title, detail: h.endpoint, value: 'Connecting', tone: 'warn' };
   return { title, detail: h.lastError ? `${h.endpoint} · ${h.lastError}` : h.endpoint, value: 'Not connected', tone: 'bad' };
+}
+
+/**
+ * The Govee BLE output's one-line state, shared by Outputs and Diagnostics. The output is
+ * configured in the package file (res/ambilight.json), so there is no switch anywhere: this
+ * only reports. A service older than 1.6.0 has no govee section at all.
+ */
+export function goveeRow(link: ServiceLink): Row {
+  const title = 'Govee backlight';
+  if (link.kind !== 'up') return { title, detail: '—', value: '—', tone: 'off' };
+  const g: GoveeOutputStatus | undefined = link.status.govee;
+  if (!g) return { title, detail: 'Not in this service build', value: '—', tone: 'off' };
+  if (!g.enabled) return { title, detail: 'Not set up', value: 'Off', tone: 'off' };
+  const session = g.session === 'aes_rc4_psk' ? 'Encrypted session' : 'Plaintext session';
+  const name = g.deviceName ?? g.target;
+  if (g.connected) return { title, detail: `${name} · ${session}`, value: 'Connected', tone: 'ok' };
+  if (g.deviceAddress) return { title, detail: g.lastError ? `${name} · ${g.lastError}` : `${name} · ${session}`, value: 'Not connected', tone: 'bad' };
+  return { title, detail: `Searching for ${g.target} · ${session}`, value: 'Searching', tone: 'warn' };
 }
 
 const CONTROLLER_HINTS = ['Is the controller powered?', 'Same Wi-Fi as the TV?', 'Hotspot “ambilight-setup” visible on a phone?'];
