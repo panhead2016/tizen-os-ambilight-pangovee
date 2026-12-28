@@ -28,6 +28,7 @@ namespace Service
             EdgeImageTests();
             ProtocolTests();
             GoveeCryptoTests();
+            GoveeWatchdogTests();
             ConfigTests();
             CommandConfigTests();
             SavedConfigTests();
