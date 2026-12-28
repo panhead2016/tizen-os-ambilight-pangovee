@@ -733,3 +733,143 @@ and the handshake port is next. If the marker is plaintext and the link
 still drops with the subscription in place, the follow-up is the
 hold-mode cadence from the research section (periodic awaited query on
 the held connection).
+
+Packaging outcome (v1.6.2): pushed as eight commits ending at
+`8751a507` (package.json "release: v1.6.2"); `GoveeBleOutput.cs`
+verify-file exact match (19,345 bytes). Build run
+https://github.com/panhead2016/tizen-os-ambilight-pangovee/actions/runs/52234841447
+— conclusion **success**. Default `tv-package` artifact yielded
+`ambilight-tv-v1.6.2.wgt` (286,650 bytes; SHA-256 matched the artifact's
+own SHA256SUMS-tv.txt), saved to the goal's `files/` folder.
+
+## v1.7.0 encrypted session (2026-12-28)
+
+**The discovery.** The H6098 does not take plaintext frames at all. It
+requires the encrypted session the Govee Home app negotiates —
+`aes_rc4_psk` in the **govee-ble-local** library (Brady-Woods), which
+carries an app-traced profile for the H6098 itself. The lamp selects
+the encrypted channel from its **BLE advertisement** (`encrypted=True`,
+`pact_type=2`, `pact_code=1`; manufacturer data `0x8843` =
+`EC00 0201 01`), **not** from the `…2b12` characteristic — on this lamp
+`…2b12` does not exist (the v1.6.2 log's `marker=none`; the Mac GATT
+dump agrees). In the library `…2b12` is only the "BGC info"
+(encryptVersion) characteristic, and the advertisement overrules it.
+The `…2b12` hunt in v1.6.1/v1.6.2 was a red herring: our plaintext
+frames were silently ignored, and the lamp drops any central that has
+not completed the handshake after ~9 s (the firmware also drops a link
+with no write for ~10–11 s). Proven on real hardware from a Mac with
+govee-ble-local before any of this was ported: discovery → connect
+(`encryption=aes_rc4_psk`) → on → red → 45 s hold → blue, no drops.
+The complete wire log of that session is saved with the goal's
+evidence (`govee-frames.log`); the lamp profile confirms **14
+segments**.
+
+**The session** (library `crypto.py`, a port of the app's
+`com.govee.encryp.ble.Safe`; ha-govee-led-ble's
+`protocol/encryption_v1.py` is the same scheme with the same key):
+
+- Frame transform, per 20-byte frame: **AES-ECB (no padding) over
+  bytes 0–15, then RC4 over the remaining bytes**, with the RC4 key
+  schedule restarted for every frame. Consequence visible in the
+  frames log: the encrypted heartbeat's wire bytes are constant
+  within a session, and the two sessions in the log have different
+  tail keystreams.
+- Pre-shared key: the 16 ASCII bytes `MakingLifeSmarte` (public; it
+  ships in both open-source implementations).
+- Handshake (opcode `0xE7`), whole frames PSK-encrypted: step 1
+  (`e7 01`, random fill — the device ignores the fill) → the device
+  replies `e7 01` carrying the **device-chosen 16-byte session key**
+  at plaintext bytes 2..17; step 2 (`e7 02`) → the device acks
+  `e7 02`. Library timeouts: step-1 reply **6.0 s** (fatal), step-2
+  ack **1.0 s** (non-fatal). The lamp retransmits its handshake
+  replies ~1 s later; for **2.0 s** after the handshake the library
+  drops raw frames that match the handshake wire bytes (they would
+  decrypt to noise under the session key).
+- After the handshake, **every** frame is session-key encrypted:
+  commands, the per-command ack notifications, and the **heartbeat**
+  — plaintext `aa 00…00 aa` (query, domain 0; the H6098 profile's
+  heartbeat code), sent every **2.0 s** fixed-rate and echoed
+  identically by the lamp.
+- **No mid-session renewal.** The second handshake in the frames log
+  (~47 s in) is a *fresh connection* after the library's own idle
+  disconnect (8 s / 30 s idle delays in the library), not a renewal:
+  a new session key is negotiated per connection. The port mirrors
+  this — handshake on every (re)connect, never mid-session. The lamp
+  needs no connect-time battery reads and no unlock frames (profile
+  `account_lock: False`, `connect_writes: ()`).
+
+**The port** (`tv/service`):
+
+- `GoveeCrypto.cs` (new, no Tizen dependencies): the transform
+  (AES via `System.Security.Cryptography`; RC4 hand-rolled — .NET has
+  none), `FrameCipher` (cached key schedule, per-frame restart),
+  handshake frame build/parse.
+- `GoveeBleOutput.cs`: gated by config. With encryption on, connect
+  resolves service + write + read characteristics (the marker read is
+  skipped), subscribes to `…2b10`, runs the handshake, then sends
+  Power/Brightness encrypted; colour frames, retries and the 2 s
+  heartbeat go through the session cipher; notifications are
+  echo-filtered during the 2 s window, then decrypted and drained,
+  and **all** notifications (handshake replies included) count in the
+  existing `notifications` status count. The heartbeat is paced
+  inside the existing worker loop and fires even when no colour frame
+  is pending; a failed heartbeat write drops the connection like any
+  failed write. `GoveeConnected` now ends `session=aes_rc4_psk`.
+- Config gate: `govee.encryption` in `res/ambilight.json`
+  (`"aes_rc4_psk"` ships baked in). Absent/empty → `none`, and the
+  plaintext path is byte-for-byte the v1.6.2 behaviour; an unknown
+  value disables the output with a config warning rather than falling
+  back to plaintext silently.
+
+**The UI** (the Govee output is finally visible on the TV):
+
+- Status: `govee.session` (`none` | `aes_rc4_psk`) added to the
+  status schema, the generated types (protocol gen) and
+  `GoveeBleOutput.WriteStatus`.
+- Outputs screen: a third, report-only **Govee backlight** card
+  alongside LED controllers / HyperHDR — connection state, device
+  name, session type and frames sent, from a shared `goveeRow`
+  helper in `tv/app/src/status.ts`. It has no switch or fields: the
+  output is configured in the package file. Layout: the cards grid is
+  now three columns and the ESP32 card's two buttons stack (they no
+  longer fit side by side at the narrower card width).
+- Diagnostics: its Outputs area has its *own* rendering (it does not
+  reuse the Outputs screen), so the Govee block was added there too —
+  status line plus session / device / frames-sent / notifications /
+  last-error facts.
+- The desktop-preview mock carries a Govee section (fake identifiers)
+  so the card renders off-TV; its old-service mode omits it, like a
+  pre-1.6.0 service.
+
+**What the tests prove, and what they cannot.** The test suite
+(`.github/tv-service-check/Tests/GoveeCryptoTests.cs`) pins the port
+against vectors **generated from the Python reference implementation
+on this machine** (never invented): the FIPS-197 AES block, the
+classic RC4 `Key`/`Plaintext` vector, frame encrypt/decrypt under the
+PSK and a fixed session key across lengths (16/17/20/40 bytes),
+deterministic handshake wire bytes for both steps, session-key
+parsing of a reference-built step-1 reply (plus negative cases), the
+frames log's structural signature (per-session constant heartbeat
+tail keystream), the heartbeat's exact bytes, and the config gate
+(aes / none / absent / unknown). Check build 0 warnings / 0 errors;
+full suite ALL TESTS PASSED; protocol check + type-check clean; the
+TV app type-checks and builds. What only the TV test can prove:
+whether Tizen's BLE stack carries this session end to end on the real
+TV — handshake timing, notification delivery, write pacing — and the
+lamp obeying the TV. Watch for `GoveeConnected … session=aes_rc4_psk`
+with no following `GoveeDisconnected`, and the strip following the
+screen.
+
+Packaging outcome (v1.7.0): pushed as nineteen commits ending at
+`3952a700` (package.json "release: v1.7.0"); `GoveeBleOutput.cs`
+(28,641 bytes) and `GoveeCrypto.cs` (10,187 bytes) verify-file exact
+matches. Build run
+https://github.com/panhead2016/tizen-os-ambilight-pangovee/actions/runs/52238601202
+— conclusion **success**. Default `tv-package` artifact yielded
+`ambilight-tv-v1.7.0.wgt` (290,837 bytes; SHA-256
+`2fc4ee06af8ceeb8b14d23579f52a1da349a3d24c08e3e2150bffc1325510522`,
+matched the artifact's own SHA256SUMS-tv.txt), saved to the goal's
+`files/` folder. Next step is Dalton's: install it, rerun the log
+receiver, and look for `GoveeConnected … session=aes_rc4_psk` holding
+with the strip following the screen; the Outputs screen's new Govee
+card and the Diagnostics outputs area should show the same state.
