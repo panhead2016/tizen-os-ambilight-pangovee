@@ -70,19 +70,34 @@ namespace Service
         private const int SlowWriteLogMs = 1000;
         private const int WatchdogIntervalMs = 1000;
         private const int StatusLogIntervalMs = 30000;
-        // Zone pacing and write pacing (v1.8.0). Zone updates run at most
-        // every ZoneTickMs — 5 Hz against the capture's ~7 fps; the mailbox
-        // already keeps only the newest frame, so the tick simply declines
-        // to write the intermediate ones. Writes are also spaced at least
-        // WritePacingMs apart (measured from the previous write's
-        // completion): v1.7.1's log shows the Tizen GATT stack failing to
-        // complete a write roughly once a minute under a sustained ~7
-        // writes/s with no gap between them, and zones multiply the writes
-        // per update — pacing caps the rate at 25 writes/s and guarantees
-        // the stack at least one connection interval between operations.
-        // The write budget this creates is worked through in GOVEE_NOTES.md.
-        private const int ZoneTickMs = 200;
-        private const int WritePacingMs = 40;
+        // Zone cadence and write pacing. v1.8.0 paced zone updates to a
+        // 200 ms tick (5 Hz) and rationed writes behind a >16/channel
+        // delta tolerance; on the TV that read as the strip trailing
+        // and stepping behind a moving picture (v1.8.2 log: ~1.3–1.7
+        // zone frames/s during a sweeping-colour test video). v1.9.0
+        // removes the tick: every offered capture frame (~7 Hz) is
+        // planned, the mailbox keeping only the newest, so coalescing
+        // is latest-only and nothing stale is ever queued. The delta
+        // tolerance lives in GoveeZones.cs (5 since v1.9.0). The write
+        // stall proved load-independent across all three write
+        // profiles (sustained ~7.5 writes/s in v1.7.1, sparse delta-only
+        // in v1.8.0, paced in v1.8.2 — ~1 stall/min each), so writes
+        // are no longer rationed for stability; they are spent on
+        // smoothness, and the 1.5 s bound + watchdog above remain the
+        // stall safety net.
+        //
+        // Writes are still spaced at least WritePacingMs apart
+        // (measured from the previous write's completion) — a floor,
+        // not a ration. The budget: a fast sweep plans ~3–6 groups per
+        // tick at ~7 ticks/s ≈ 20–40 writes/s; at the old 40 ms pacing
+        // (25 writes/s cap) the pacing itself would throttle that and
+        // add lag, so v1.9.0 uses 25 ms (40 writes/s cap) — above the
+        // sweep load, still on the order of one BLE connection
+        // interval between operations. A pathological tick (14
+        // singleton groups) spreads over ≥350 ms; while it drains,
+        // newer frames coalesce in the mailbox, so the plan rate
+        // self-throttles instead of queueing stale colours.
+        private const int WritePacingMs = 25;
 
         private readonly GoveeSettings _settings;
         private readonly Action<string, string> _log;
@@ -124,7 +139,6 @@ namespace Service
         // Both are worker-thread only, like the rest of the send path.
         private readonly GoveeZonePlanner _zonePlanner;
         private int[] _zoneMap;
-        private long _nextZoneTicks;                // worker-owned
         private long _lastWriteTicks;               // worker-owned (WritePacket pacing)
         private int _scanErrorLogged;               // scan handler logs at most once per scan
         private int _backoffMs = 1000;
@@ -286,28 +300,14 @@ namespace Service
                         _nextHeartbeatTicks = Environment.TickCount64 + HeartbeatIntervalMs;
                     }
 
-                    var next = Volatile.Read(ref _pending);
-                    if (next == null) continue;
-
-                    // Zone updates are paced to ZoneTickMs: peek, and if the
-                    // tick has not arrived, wait for it instead of taking the
-                    // frame. The mailbox holds only the newest frame and the
-                    // capture re-offers several times a second, so the frame
-                    // taken at the tick is at least as fresh as this one —
-                    // waiting loses nothing and the intermediate frames are
-                    // the coalescing the write budget counts on.
-                    bool zoned = _zonePlanner != null && next.Rgb.Length == GoveeZoneMap.LayoutSegments * 3;
-                    if (zoned)
-                    {
-                        long nowTicks = Environment.TickCount64;
-                        if (nowTicks < _nextZoneTicks)
-                        {
-                            WaitHandle.WaitAny(wakeOrStop, (int)Math.Min(_nextZoneTicks - nowTicks, 500));
-                            continue;
-                        }
-                    }
-
-                    next = Interlocked.Exchange(ref _pending, null);
+                    // Every offered frame is planned (v1.9.0 — the v1.8.0
+                    // 200 ms zone tick is gone). The mailbox holds only
+                    // the newest frame, so taking it here is latest-only
+                    // coalescing: if writes are still draining an earlier
+                    // frame's groups, the frames offered meanwhile have
+                    // already collapsed into this one — nothing stale is
+                    // ever queued behind them.
+                    var next = Interlocked.Exchange(ref _pending, null);
                     if (next == null) continue;
 
                     var writes = BuildColourFrames(next, Environment.TickCount64, out bool planned);
@@ -316,7 +316,6 @@ namespace Service
                         WriteSessionFrame(GoveeProtocol.StaticColour(r, g, b, mask));
                         if (planned) _zonePlanner.Commit(mask, r, g, b);
                     }
-                    if (planned) _nextZoneTicks = Environment.TickCount64 + ZoneTickMs;
                     // framesSent counts frames the lamp was actually written:
                     // a zone tick whose colours all match the last sent ones
                     // writes nothing and is not counted (the heartbeat above
@@ -451,11 +450,9 @@ namespace Service
                 WriteSessionFrame(GoveeProtocol.Power(true));
                 WriteSessionFrame(GoveeProtocol.Brightness(_settings.Brightness));
                 // A new session starts from an unknown strip state: the
-                // zone planner forgets what it last sent (its first frame
-                // repaints every segment) and the zone tick starts open,
-                // so that frame goes out at once.
+                // zone planner forgets what it last sent, so its first
+                // frame repaints every segment and goes out at once.
                 _zonePlanner?.Reset();
-                _nextZoneTicks = 0;
                 _nextHeartbeatTicks = Environment.TickCount64 + HeartbeatIntervalMs;
                 _nextStatusLogTicks = Environment.TickCount64 + StatusLogIntervalMs;
                 MarkStateChanged();
@@ -811,14 +808,16 @@ namespace Service
         {
             var client = Volatile.Read(ref _client) ?? throw new ObjectDisposedException("govee client");
             var write = _write ?? throw new ObjectDisposedException("govee characteristic");
-            // Paced (v1.8.0): at least WritePacingMs between writes,
-            // measured from the previous write's completion. The writes are
+            // Paced: at least WritePacingMs between writes, measured
+            // from the previous write's completion. The writes are
             // already without response (set in Connect, matching the
-            // reference) — what v1.7.1's stalls correlate with is the
-            // sustained back-to-back rate, and zones multiply the writes
-            // per update, so the gap is enforced here, in the one place
-            // every packet goes through (colour, heartbeat, handshake,
-            // power). Worker thread only, like the rest of the send path.
+            // reference). Pacing began in v1.8.0 as stall protection;
+            // the stall has since proven load-independent (see the
+            // constants), so the gap survives only as a floor that
+            // guarantees the stack a beat between operations, enforced
+            // here, in the one place every packet goes through (colour,
+            // heartbeat, handshake, power). Worker thread only, like
+            // the rest of the send path.
             long lastWrite = _lastWriteTicks;
             if (lastWrite != 0)
             {
