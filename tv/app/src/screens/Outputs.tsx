@@ -343,13 +343,16 @@ export function Outputs(p: ScreenProps) {
           <p class="out-note bottom">Switched off, the address is kept and nothing is sent to the server. A lower priority number wins over other HyperHDR sources.</p>
         </section>
 
-        <section class="out-card" aria-labelledby="out-gov">
+        <section class="out-card out-card-wide" aria-labelledby="out-gov">
           <div class="out-card-head">
             <span class="out-icon"><BulbIcon /></span>
             <div class="out-card-titles">
               <h2 id="out-gov">Govee backlight</h2>
               <span class="out-card-sub">{govSub}</span>
             </div>
+            {gov?.enabled && (
+              <div class="out-card-state"><StatusPill tone={grow.tone}>{grow.value}</StatusPill></div>
+            )}
           </div>
 
           {!status ? (
@@ -369,17 +372,12 @@ export function Outputs(p: ScreenProps) {
             </div>
           ) : (
             <>
-              <div class="out-conn" role="status">
-                <StatusDot tone={grow.tone} />
-                <span class="out-conn-text">
-                  <span class={`out-conn-title tone-${grow.tone}`}>{grow.value}</span>
-                  <span class="out-card-sub">{grow.detail}</span>
-                </span>
-              </div>
-              <dl class="out-facts">
+              <dl class="out-facts out-facts-wide">
                 <div><dt>Device</dt><dd class="ui-num">{gov.deviceName ?? gov.target}</dd></div>
-                <div><dt>Session</dt><dd class="ui-num">{gov.session}</dd></div>
-                <div><dt>Frames sent</dt><dd class="ui-num">{gov.framesSent}</dd></div>
+                <div><dt>Address</dt><dd class="ui-num">{gov.deviceAddress ?? '—'}</dd></div>
+                <div><dt>Session</dt><dd class="ui-num">{gov.session === 'aes_rc4_psk' ? 'aes_rc4_psk · encrypted' : 'none · plaintext'}</dd></div>
+                <div><dt>Frames sent</dt><dd class="ui-num">{gov.framesSent} · {gov.writeErrors} failed</dd></div>
+                <div><dt>Notifications</dt><dd class="ui-num">{gov.notifications}</dd></div>
               </dl>
               {gov.lastError && <p class="out-error" role="alert">{gov.lastError}</p>}
             </>
