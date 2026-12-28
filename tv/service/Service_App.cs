@@ -19,6 +19,7 @@ namespace Service
         // Swapped by ApplyOutputs (main thread), read by OnFrame (capture thread).
         private volatile Esp32Output _esp32;
         private volatile HyperHdrOutput _hyperHdr;
+        private volatile GoveeBleOutput _govee;
         // What HyperHDR gets: the edges, or the video's full frame (hyperhdr.fullFrame, #74).
         private HyperHdrFeed _feed;
         private CaptureBackend _captureMode;
@@ -220,10 +221,12 @@ namespace Service
         {
             var esp32 = _esp32;
             var hyperHdr = _hyperHdr;
+            var govee = _govee;
             var capture = _capture;
             return StatusJson.Build(w => StatusJson.WriteService(w, _version, capture != null ? (Action<Utf8JsonWriter>)capture.WriteJson : null,
                 esp32 != null ? (Action<Utf8JsonWriter>)esp32.WriteStatus : null,
                 hyperHdr != null ? (Action<Utf8JsonWriter>)(w => hyperHdr.WriteStatus(w, _feed.WriteJson)) : null,
+                govee != null ? (Action<Utf8JsonWriter>)govee.WriteStatus : null,
                 _config, _captureSettings));
         }
 
@@ -233,6 +236,7 @@ namespace Service
         private void OnFrame(EdgeFrame frame)
         {
             _esp32?.Send(frame);        // UDP, non-blocking
+            _govee?.Offer(frame);       // BLE: a mailbox, written on its own thread
             // HyperHDR: these edges or the full frame (HyperHdrFeed); a mailbox, sent on its thread.
             // Called under FrameArbiter's lock, so Chosen is this frame's source (null for black).
             if (_hyperHdr != null) _feed.OnEdges(frame, _capture?.Chosen);
@@ -285,11 +289,34 @@ namespace Service
                 }
             }
 
+            var oldGovee = _govee;
+            if (!(next.Govee.Enabled && oldGovee != null && oldGovee.Settings.SameAs(next.Govee)))
+            {
+                GoveeBleOutput started = null;
+                if (next.Govee.Enabled)
+                {
+                    started = new GoveeBleOutput(next.Govee, log);
+                    started.Start();
+                }
+                _govee = started;
+                // Dispose can wait out a scan or a connect attempt, so not on the main thread:
+                // the command's reply must not wait for it.
+                if (oldGovee != null)
+                {
+                    Task.Run(() =>
+                    {
+                        try { oldGovee.Dispose(); }
+                        catch (Exception ex) { SendLog("GoveeStopError", ex.Message); }
+                    });
+                }
+            }
+
             _config = next;
             _feed.FullFrame = next.HyperHdr.Enabled && next.HyperHdr.FullFrame;
             if (_capture != null) WarnFullFrameWithoutPictures(next);
             var hyperHdr = _hyperHdr;
-            SendLog("Config", $"source={(next.Source == OutputSource.Saved ? "saved" : "package")} esp32={next.Esp32Enabled} hyperhdr={(hyperHdr != null ? hyperHdr.Endpoint : "off")}");
+            var govee = _govee;
+            SendLog("Config", $"source={(next.Source == OutputSource.Saved ? "saved" : "package")} esp32={next.Esp32Enabled} hyperhdr={(hyperHdr != null ? hyperHdr.Endpoint : "off")} govee={(govee != null ? govee.Target : "off")}");
             foreach (var warning in next.Warnings) SendLog("ConfigWarning", warning);
         }
 
@@ -358,6 +385,7 @@ namespace Service
                 // re-initialise capture so it re-reads the hardware condition. Also ends a pause.
                 _discovery?.TriggerNow();
                 _hyperHdr?.ReconnectNow();
+                _govee?.ReconnectNow();
                 _capture?.Restart();
             }
         }
@@ -368,6 +396,7 @@ namespace Service
             _capture?.Dispose();
             _statusPort?.Dispose();
             _hyperHdr?.Dispose();
+            _govee?.Dispose();
             _esp32?.Dispose();
             _discovery?.Dispose();
             base.OnTerminate();
