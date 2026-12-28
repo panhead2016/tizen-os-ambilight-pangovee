@@ -2191,3 +2191,131 @@ the service), log receiver running, sweeping-colour test video
 plus a scene-cut check — then read the tracking by eye against
 the retest list above, with `interp=` and the disconnect count
 from the log behind it.
+
+## v1.12.1 abandon bound (2026-12-28)
+
+v1.12.0's retest split the verdict again, and this time the split
+indicted a constant, not a design. Dalton's video verdict: "Horrible.
+Literally so off sync." The log underneath it was the healthiest of
+the night — **zero `GoveeDisconnected`**, interpolation active
+(`interp=` 320–766 per 30 s) — yet frame-sampled comparison of the
+screen's edge hue against the wall glow showed the strip trailing by
+a **variable ~0 to ~1.5 s, worst early in fast motion**. The session
+also logged **26 `GoveeWriteAbandoned` in ~2 min of sweeping**
+(against 2 in the whole v1.11.0 session — interpolation's constant
+write stream buys proportionally more roulette tickets), and
+writeAvgMs rose 3–4 → 7–8.
+
+### The mechanism: the abandon bound IS the stale window
+
+Under the v1.11.0 abandon design, a wedged write's segment group is
+not resent until the writer's reap fires — and the reap fired at the
+**1500 ms** bound, a figure inherited from the drop era, when the
+same constant also timed the blocking wait before a reconnect and
+caution was warranted. So each wedge parked its group at a stale
+colour for up to ~1.5 s while the glide moved on without it. On the
+test gradient — a full rainbow in ~2.5 s — a group held the full
+bound displays a colour **~216° wrong**, and with 26 wedges in two
+minutes some group was almost always in the penalty box, the stale
+patch hopping around the strip. That variable 0–1.5 s trail is the
+single largest lag term in the system: capture contributes ~140 ms,
+the glide ~100–200 ms, writes ~3–8 ms — the bound contributed up to
+1500.
+
+### The change: split the constant, reap at 200 ms
+
+`WriteTimeoutMs` did double duty (connect-time blocking wait +
+steady-state abandon bound), so v1.12.1 splits it:
+
+- **`AbandonBoundMs = 200`** (new, `GoveeBleOutput.cs`) — the
+  writer's reap (`Tracker.TryAbandon`) now uses this and only this.
+- **`WriteTimeoutMs = 1500`, unchanged** — the connect-time ritual
+  keeps its semantics exactly: the CCCD subscribe write and
+  `WritePacket` (the handshake writes) still fail the connect at
+  1500 ms. A session that cannot be ESTABLISHED is still a different
+  failure from a write that wedges mid-stream.
+
+Justification against the measured latency distribution
+(v1.10.0–v1.12.0 telemetry): healthy writes complete at a **3–8 ms
+mean** with a **typical interval max of 24–80 ms**. A write silent
+at 200 ms is ~25–60× the healthy mean — not slow, wedged. The one
+outlier on record, a single **352 ms** completion in v1.12.0's
+busiest early window, does not argue for a larger bound: 250 or
+300 ms would still falsely abandon it (352 > 300) while charging
+every true wedge 25–50% more stale time, and covering it outright
+(~400 ms) would double the stale window to save one redundant
+resend. A false abandon is nearly free by design — the late
+completion is swallowed whole (v1.11.0), and the rollback resends
+the easer's CURRENT working colour, which by reap time is what the
+lamp should show anyway. A true wedge's cost is exactly the stale
+window. The asymmetry decides: **200 ms**. Worst-case staleness per
+wedge is now ~200 ms + one reap cadence (~25 ms mid-glide, ≤100 ms
+settled) instead of ~1.5 s.
+
+### Knock-on re-derivations (no logic changed)
+
+- **Cluster guard.** In a queue-jam, abandons now arrive at the
+  200 ms cadence, so ClusterLimit (4) consecutive abandons fire
+  **~0.8 s** after the first wedge (was ~6 s) — still ~12× ahead of
+  the traffic watchdog's 10 s, which remains the slower backstop
+  the guard exists to beat. The false-fire math is **count-based,
+  not time-based, and unchanged**: P(4 in a row) ≈ p³ per abandon,
+  where p is the per-write abandon probability. The shorter bound
+  adds a false-abandon term to p — P(a healthy write exceeds
+  200 ms), which the measured distribution puts at ≲1/2000 (one
+  352 ms sample in thousands of writes) — leaving p dominated by
+  the ~1/300–1/900 true-wedge rate and the false-fire probability
+  at ~4×10⁻⁸ per abandon, as before.
+- **Heartbeat arithmetic.** Beats still issue at t, t+2 s, t+4 s
+  (due 2 s after the previous ISSUE); a wedged beat is now
+  abandoned at ~t+0.2 instead of t+1.5, so three consecutive
+  abandoned heartbeats span ~4.2 s of issues — still inside the
+  traffic watchdog's 10 s of silence, and wedges still trip nothing
+  themselves. In a real jam the cluster guard fires first (~0.8 s),
+  as before, only sooner.
+- **Tests.** The tracker takes the bound as a parameter, so the
+  reap checks in `GoveeWriterTests.cs` now run at the production
+  value (200, with the boundary timestamps re-derived: no abandon
+  at exactly 200, abandon at 201 with `OutstandingMs == 201`, the
+  younger write abandoned at its own 201). The guard checks are
+  untouched — consecutiveness and the 30 s window are
+  bound-independent.
+
+### What the retest should show
+
+Install v1.12.1 (restarts the service), log receiver running, the
+same sweeping-colour test video:
+
+1. **The trail collapses.** An abandoned group now resends within
+   ~0.2 s; on the fast rotating gradient the wall glow should track
+   the screen within a fraction of a second everywhere — no patch
+   sitting a quarter-rainbow behind while its group waits out the
+   old 1.5 s.
+2. **Abandons may read slightly more frequent** in the log — the
+   200 ms bound also catches the rare merely-slow write — and that
+   is the trade working as intended: each one costs one resend,
+   not 1.5 s of wrong colour. `GoveeDisconnected` stays at zero;
+   the cluster guard stays silent (4 consecutive abandons would
+   now surface within ~0.8 s if a real jam ever occurred).
+3. **Nothing else moved:** the glide, the snap, the idle profile,
+   the connect ritual and the watchdog are byte-for-byte the
+   v1.12.0 behaviour outside the reap call and its comments.
+
+Shipped: pushed as six content commits ending at `db9fe5a5`
+(package.json "release: v1.12.1"), then this section's notes
+commit; `GoveeBleOutput.cs` (86,512 bytes), `GoveeWriter.cs`,
+`GoveeWriterTests.cs`, `package.json`, `tv/ui/config.xml` and
+`tv/service/tizen-manifest.xml` verified byte-exact on read-back.
+Local validation before pushing: API6 check build 0 warnings /
+0 errors (warnaserror); full test suite ALL TESTS PASSED; protocol
+check clean; sync-versions `--check` clean. Build run
+https://github.com/panhead2016/tizen-os-ambilight-pangovee/actions/runs/52266159868
+— conclusion **success**. Default `tv-package` artifact:
+`ambilight-tv-v1.12.1.wgt`, 299,436 bytes, SHA-256
+`6c2ea49dc5aeeca5862d8627b3cef46cb5880b39f0bc906851fce33a5fc70578`
+(matched the artifact's own SHA256SUMS-tv.txt), saved to the goal's
+`files/` folder. Next step is Dalton's: install v1.12.1 (restarts
+the service), log receiver running, the sweeping-colour test
+video — then judge the tracking by eye against point 1 above,
+with the abandon count and the disconnect count from the log
+behind it; the gate after that remains the movie-length watch.
