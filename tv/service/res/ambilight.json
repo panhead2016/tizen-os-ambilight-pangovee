@@ -1,6 +1,10 @@
-// Output settings for the TV service. Bundled into the package — edit, then rebuild
-// and reinstall. Comments and trailing commas are allowed.
-// Reference: docs/HYPERHDR.md and docs/ARCHITECTURE.md.
+// Output settings for the TV service. Bundled into the package — these are the
+// factory defaults; the app's Govee panel (set-outputs) overrides the panel keys
+// (enabled, brightness, satBoost, subtitleFilter, zoneStart, zoneFlip) and its
+// values are saved across restarts. The identity keys below (namePrefix, address,
+// segmentCount, encryption) only ever come from here. Comments and trailing
+// commas are allowed.
+// Reference: GOVEE_NOTES.md and docs/ARCHITECTURE.md.
 {
   // Screen capture: "auto" (the hardware capture; the experimental video-plane capture joins it
   // when the hardware capture has no picture, the screen capture only on a TV with neither),
@@ -8,36 +12,20 @@
   // "ppi", "videoPlane", "screen".
   // "captureBackend": "auto",
 
-  // Stream to ESP32 controllers found by UDP broadcast (this project's firmware).
-  "esp32": {
-    "enabled": true
-  },
-
-  // Stream to a HyperHDR server (v20+) through its FlatBuffers input.
-  "hyperhdr": {
-    "enabled": false,
-    "host": "",            // IP address of the HyperHDR machine, e.g. "192.168.1.50"
-    "port": 19400,         // HyperHDR → Network services → Flatbuffers server port
-    "priority": 150,       // 50–250; lower wins. HyperHDR's own grabbers use 240/245
-    "imageWidth": 64,      // size of the image synthesised from the edge samples
-    "imageHeight": 36,
-    "fullFrame": false     // experimental: send the video itself (160×90) when there is a picture (docs/HYPERHDR.md)
-  },
-
   // Drive a Govee TV backlight directly over Bluetooth LE from the TV (no camera,
   // no Govee cloud). Per-segment zones: each of the strip's segments follows the
   // screen edge beside it. Target model: Govee RGBIC TV Backlight 3S, H6098 —
   // see GOVEE_NOTES.md for what is and isn't verified about that model.
   "govee": {
     "enabled": true,
-    "namePrefix": "Govee_H6098",  // advertised BLE name prefix the scan looks for
-    "address": "",                // BLE address ("AA:BB:CC:DD:EE:FF"); set it to skip the scan
-    "brightness": 100,            // 0–100, sent once per connection as the master brightness
-    "segmentCount": 14,           // segments the colour mask covers; 14 confirmed for the H6098 (govee-ble-local profile + the 2026-12-28 hardware session)
-    "zoneStart": 11,              // zones: capture-walk position (clockwise from top-left) of segment 0; 11 = bottom-left corner, front view
-    "zoneFlip": false,            // zones: true mirrors the segment walk, for a strip installed the other way round
-    "satBoost": 1.4,              // saturation boost (theoryofchao's Picture.finish(), GoveeColour.cs): 1.4 = their averaging-path factor, 1.8/2.6 = their vivid factors; 1.0 = off
-    "subtitleFilter": true,       // hold the bottom samples through subtitle flashes in dark scenes (GoveeColour.cs)
-    "encryption": "aes_rc4_psk"   // the encrypted session the Govee Home app runs; this lamp ignores plaintext. "none" restores the plaintext path
+    "namePrefix": "Govee_H6098",
+    "address": "",
+    "brightness": 100,
+    "segmentCount": 14,
+    "zoneStart": 11,
+    "zoneFlip": false,
+    "satBoost": 1.4,
+    "subtitleFilter": true,
+    "encryption": "aes_rc4_psk"
   }
 }
