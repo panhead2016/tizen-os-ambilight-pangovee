@@ -133,12 +133,15 @@ namespace Service
     // not the per-segment target — the lamp shows the representative, so
     // the delta test must compare against it or a grouped segment could
     // sit a full tolerance away from its target forever. Since v1.10.0
-    // the caller is the writer thread and commits at ISSUE time: any
-    // write whose fate turns out worse than issued fails the whole
-    // session, and the planner is discarded with it (a fresh planner
-    // plans the next connection), so a partial plan never survives into
-    // a new session. The 5 s full refresh bounds the remaining gap — a
-    // frame the stack accepts but the lamp drops.
+    // the caller is the writer thread and commits at ISSUE time. Since
+    // v1.11.0 a write the stack never completes is ABANDONED, not fatal:
+    // the writer calls Uncommit(mask) for the group it carried, rolling
+    // those segments back to unknown so the next Plan resends them, and
+    // the session (and this planner) lives on. A write whose fate is an
+    // active refusal — faulted, cancelled, returned false — still fails
+    // the whole session, and the planner is discarded with it. The 5 s
+    // full refresh bounds the remaining gap — a frame the stack accepts
+    // but the lamp drops.
     sealed class GoveeZonePlanner
     {
         public const int ColourTolerance = 5;
@@ -210,6 +213,22 @@ namespace Service
                 _lastSent[3 * s + 1] = g;
                 _lastSent[3 * s + 2] = b;
                 _known[s] = true;
+            }
+        }
+
+        // Roll a Commit back to unknown (v1.11.0): the write that carried
+        // this mask was abandoned — the stack never completed it, so the
+        // lamp may never have seen the frame — and the masked segments
+        // must be planned again. The last-sent colours are kept (they are
+        // only consulted for known segments); the full-refresh clock is
+        // untouched, so an abandon late in the refresh cycle is still
+        // bounded by the refresh as well.
+        public void Uncommit(ulong mask)
+        {
+            for (int s = 0; s < _segmentCount; s++)
+            {
+                if ((mask & (1UL << s)) == 0) continue;
+                _known[s] = false;
             }
         }
 
