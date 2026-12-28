@@ -39,7 +39,11 @@ namespace Service
     // per the project's nothing-deleted convention) and the file carries
     // the colour-rate cap instead: GoveeColourCap, the slot gate that
     // holds colour writes to 10/second while the writer plans from the
-    // newest desired state's exact colours again.
+    // newest desired state's exact colours again. Since v1.14.0 the cap
+    // counts REPAINTS, not writes — a burst of up to MaxBurst colour
+    // writes per slot — because the paint frame (GoveeZones.cs's
+    // GoveePaintPlanner) made a zone repaint a fixed 4 writes and the
+    // per-write slot starved it (see the cap's own comment).
 
     // One desired strip state, published by the worker (planner side) and
     // consumed by the writer. Immutable: a state is never mutated after
@@ -151,11 +155,12 @@ namespace Service
     // What the reap needs to dispose of one abandoned write: everything
     // the writer recorded at issue time so the write's optimistic effects
     // can be undone. Mask/Generation identify the planner commit the write
-    // carried (a colour group's segment mask; a whole-strip paint's
-    // generation); RetryPlain is set only for session one-shots (power,
-    // brightness), whose plain frame the writer re-queues — losing one
-    // would leave the lamp off or dim for the whole session, where a lost
-    // colour frame is corrected by the next plan.
+    // carried (a zone write's segment mask — a masked group's, or a paint
+    // page's since v1.14.0; a whole-strip paint's generation); RetryPlain
+    // is set only for session one-shots (power, brightness), whose plain
+    // frame the writer re-queues — losing one would leave the lamp off or
+    // dim for the whole session, where a lost colour frame is corrected
+    // by the next plan.
     struct GoveeAbandonedWrite
     {
         public long Id;
@@ -359,49 +364,96 @@ namespace Service
         public int Consecutive { get { lock (_gate) return _consecutive; } }
     }
 
-    // The colour-rate cap (v1.13.0): a pure slot gate the writer consults
-    // before issuing a colour write. One slot per SlotMs; a colour write
-    // may issue only while the gate is open, and issuing consumes the
-    // slot — the next opens SlotMs after that issue. Slots are spent,
-    // never banked: the gate's state is a single deadline, not a token
-    // count, so after a long quiet stretch the gate is simply open and
-    // there is no catch-up burst. Asking (IsOpen) never consumes, so a
-    // write that then fails to issue (the in-flight budget was busy with
-    // a heartbeat) does not waste the slot. Writer-thread only, like the
-    // planner it gates — no locking.
+    // The colour-rate cap (v1.13.0; burst form since v1.14.0): a pure
+    // gate the writer consults before issuing a colour write. The gate
+    // works in REPAINTS, not writes: a burst of up to MaxBurst colour
+    // writes may issue back-to-back (each still spaced by the writer's
+    // 25 ms pacing floor), and the next burst may not open until SlotMs
+    // after the current one opened. A burst closes when it reaches
+    // MaxBurst writes or when the writer reports the plan exhausted
+    // (EndBurst — nothing left to send); the slot deadline is set by
+    // the burst's FIRST write and never moves, so bursts cannot chain
+    // into a continuous stream, and slots are spent, never banked:
+    // after a long quiet stretch the gate is simply open, with no
+    // catch-up burst owed. Asking (IsOpen) never consumes, so a write
+    // that then fails to issue (the in-flight budget was busy with a
+    // heartbeat) does not waste the burst. Writer-thread only, like
+    // the planner it gates — no locking.
     //
-    // Why a cap at all: the lamp displays a settled colour perfectly and
-    // smears a fast stream. Dalton's v1.12.1 evidence splits cleanly —
-    // "color looks great on solids," while the fast rotating-gradient
-    // test at ~32 writes/s of easer intermediates and resends rendered
-    // as faint, barely-tracking mud. The two send rates Dalton ever
-    // praised were v1.7.1's ~7.5 writes/s (whole-strip) and v1.8.0's
-    // sparse delta-only zone stream; every build since pushed the rate
-    // up and read worse. The capture source itself produces only ~7 new
-    // frames a second, so 10 writes/s (SlotMs = 100) sits just above the
-    // source rate and both praised rates, with headroom for a repaint's
-    // groups to spread across consecutive slots. The gate governs
-    // COLOUR writes only — zone groups and whole-strip paints. The
-    // heartbeat (fixed 2 s) and the connect one-shots (power,
-    // brightness) are session upkeep and never wait for a slot; the
-    // planner's 5 s full refresh rides the cap like any other colour
-    // write (see GOVEE_NOTES v1.13.0 for why it needs no exemption).
+    // Why a cap at all: the lamp displays a settled colour perfectly
+    // and smears a fast stream. Dalton's v1.12.1 evidence splits
+    // cleanly — "color looks great on solids," while the fast
+    // rotating-gradient test at ~32 writes/s of easer intermediates
+    // and resends rendered as faint, barely-tracking mud. The two send
+    // rates Dalton ever praised were v1.7.1's ~7.5 writes/s
+    // (whole-strip) and v1.8.0's sparse delta-only zone stream.
+    //
+    // Why the v1.14.0 burst form: v1.13.0's cap counted WRITES (one
+    // per 100 ms slot), a discipline designed when a zone repaint cost
+    // one masked frame per colour group (a handful, up to 14). A
+    // repaint therefore took the better part of a second to drain
+    // through the slots, and on the wheel test the strip showed a
+    // smeared average of where the picture had been — "the wheel
+    // doesnt even change colors now." The paint frame (v1.14.0) makes
+    // a repaint a FIXED 4 writes, so the cap's natural unit becomes
+    // the repaint: MaxBurst = 4 is exactly one full paint repaint, and
+    // SlotMs = 100 caps repaints at 10/second — just above the capture
+    // source's ~7 fps, so a steady-state repaint can start for every
+    // capture frame with headroom, while the write ceiling stays
+    // explicit (≤ MaxBurst writes per slot, and the 25 ms pacing floor
+    // independently caps issue at 40 writes/s). The external regime
+    // agrees: theoryofchao's TV app sustained 14.4–19.4 UPDATES/s
+    // (whole-strip repaints of 4 paint messages) against the H2A41
+    // with ~0.06 s strip replies — our 10 repaints/s ceiling sits
+    // below their measured sustained rate. The gate governs COLOUR
+    // writes only — zone paint pages, masked groups and whole-strip
+    // paints. The heartbeat (fixed 2 s) and the connect one-shots
+    // (power, brightness) are session upkeep and never wait for a
+    // slot; the planner's 5 s full refresh rides the cap like any
+    // other colour work (see GOVEE_NOTES v1.13.0 for why it needs no
+    // exemption).
     sealed class GoveeColourCap
     {
-        public const int SlotMs = 100;   // 10 colour writes per second
+        public const int SlotMs = 100;    // one repaint burst per 100 ms (10 repaints/second)
+        public const int MaxBurst = 4;    // colour writes per burst: one full paint repaint
 
-        private long _nextSlotTicks;     // 0: a session's first colour write is immediate
+        private long _nextSlotTicks;      // 0: a session's first burst is immediate
+        private int _burstUsed;           // colour writes issued in the open burst; 0: no burst open
 
-        // The next tick at which a colour write may issue.
+        // The next tick at which a new burst may open (meaningful when
+        // no burst is open; mid-burst it is the open burst's deadline).
         public long NextSlotTicks => _nextSlotTicks;
 
-        // True when a colour write may issue now. A peek — asking never
-        // consumes the slot.
-        public bool IsOpen(long nowTicks) => nowTicks >= _nextSlotTicks;
+        // True while a burst is open — the writer is mid-repaint and
+        // the remaining writes of that repaint may issue at once.
+        public bool InBurst => _burstUsed > 0;
 
-        // Record that a colour write issued at nowTicks: the next slot
-        // opens SlotMs after it.
-        public void Consume(long nowTicks) => _nextSlotTicks = nowTicks + SlotMs;
+        // True when a colour write may issue now: a burst is open with
+        // room left in it, or the slot has arrived. A peek — asking
+        // never consumes.
+        public bool IsOpen(long nowTicks) => _burstUsed > 0 || nowTicks >= _nextSlotTicks;
+
+        // Record that a colour write issued at nowTicks. The first
+        // write of a burst sets the slot deadline (the next burst
+        // opens SlotMs after THIS one opened — bursts are measured
+        // from their start, so a burst's own length never pushes its
+        // successor); later writes of the same burst leave it alone.
+        // The MaxBurst-th write closes the burst: the next colour
+        // write waits for the slot like any fresh repaint.
+        public void Consume(long nowTicks)
+        {
+            if (_burstUsed == 0) _nextSlotTicks = nowTicks + SlotMs;
+            _burstUsed++;
+            if (_burstUsed >= MaxBurst) _burstUsed = 0;
+        }
+
+        // Close the open burst early: the writer's plan is exhausted
+        // (the lamp is current), so the repaint is over however many
+        // writes it took. The slot deadline stands — a change a moment
+        // later still waits for it — so an early-closed burst buys no
+        // extra rate; it only stops a half-finished repaint's leftover
+        // room from leaking into the next one.
+        public void EndBurst() => _burstUsed = 0;
     }
 
     // The colour interpolator (v1.12.0): the pure easing the writer plans
