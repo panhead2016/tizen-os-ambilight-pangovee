@@ -36,6 +36,8 @@
     "segmentCount": 14,           // segments the colour mask covers; 14 confirmed for the H6098 (govee-ble-local profile + the 2026-12-28 hardware session)
     "zoneStart": 11,              // zones: capture-walk position (clockwise from top-left) of segment 0; 11 = bottom-left corner, front view
     "zoneFlip": false,            // zones: true mirrors the segment walk, for a strip installed the other way round
+    "satBoost": 1.4,              // saturation boost (theoryofchao's Picture.finish(), GoveeColour.cs): 1.4 = their averaging-path factor, 1.8/2.6 = their vivid factors; 1.0 = off
+    "subtitleFilter": true,       // hold the bottom samples through subtitle flashes in dark scenes (GoveeColour.cs)
     "encryption": "aes_rc4_psk"   // the encrypted session the Govee Home app runs; this lamp ignores plaintext. "none" restores the plaintext path
   }
 }
