@@ -539,7 +539,7 @@ namespace Service
                 "outputs after set-outputs: source saved, the command's keys only");
             var keys = new List<string>();
             foreach (var p in j.EnumerateObject()) keys.Add(p.Name);
-            Check(string.Join(",", keys) == "version,capture,esp32,hyperhdr,outputs,configWarnings", "status sections in order, esp32 / hyperhdr unchanged");
+            Check(string.Join(",", keys) == "version,capture,esp32,hyperhdr,govee,outputs,configWarnings", "status sections in order, esp32 / hyperhdr unchanged");
         }
 
         // ---------------------------------------------------------------- Launcher commands
@@ -738,7 +738,7 @@ namespace Service
                 OutputConfig.Parse(@"{ ""hyperhdr"": { ""host"": 5 } }"), bad))).RootElement;
             keys.Clear();
             foreach (var p in status.EnumerateObject()) keys.Add(p.Name);
-            Check(string.Join(",", keys) == "version,capture,captureSettings,esp32,hyperhdr,outputs,configWarnings", "status sections with captureSettings after capture");
+            Check(string.Join(",", keys) == "version,capture,captureSettings,esp32,hyperhdr,govee,outputs,configWarnings", "status sections with captureSettings after capture");
             var warnings = status.GetProperty("configWarnings");
             Check(warnings.GetArrayLength() == 2 && warnings[0].GetString() == "hyperhdr.host must be a string" && warnings[1].GetString().Contains("capture settings"),
                 "capture settings warnings follow the output ones");
