@@ -791,7 +791,8 @@ namespace Service
                 var group = NextColourGroup(session, now, out bool stripPaint, out long paintGeneration);
                 if (group == null) return;
                 var (mask, r, g, b) = group.Value;
-                if (!TryIssue(session, GoveeProtocol.StaticColour(r, g, b, mask), "colour", mask, paintGeneration)) return;
+                if (!TryIssue(session, stripPaint ? GoveeProtocol.StaticColour(r, g, b, mask)
+                    : GoveeProtocol.PaintPage(session.ZoneEaser.Work, FirstSegment(mask) / GoveeProtocol.SegmentsPerPage), "colour", mask, paintGeneration)) return;
                 // Committed at issue, not at completion: the planner's
                 // record is "what the lamp was last told". If the write
                 // is later ABANDONED, the reap rolls this commit back
@@ -814,7 +815,7 @@ namespace Service
                     // its books stay the lamp's truth.
                     session.Planner?.Commit(mask, r, g, b);
                 }
-                else if (session.Planner != null) session.Planner.Commit(mask, r, g, b);
+                else if (session.Planner != null) session.Planner.CommitPage(mask, session.ZoneEaser.Work);
                 Interlocked.Increment(ref _framesSent);
             }
         }
@@ -845,6 +846,13 @@ namespace Service
         //     then is the session dropped — the Drop/reconnect the
         //     wedge used to cause on its own.
         // Returns true when the guard fired and the pass must stop.
+        private static int FirstSegment(ulong mask)
+        {
+            int s = 0;
+            while ((mask & 1UL) == 0) { mask >>= 1; s++; }
+            return s;
+        }
+
         private bool HandleAbandoned(WriterSession session, GoveeAbandonedWrite abandoned, long now)
         {
             _writeStats.RecordAbandon();
@@ -911,8 +919,8 @@ namespace Service
             {
                 var planner = session.Planner;
                 if (planner == null) return null;
-                var groups = planner.Plan(session.ZoneEaser.Work, nowTicks);
-                return groups.Length > 0 ? groups[0] : ((ulong Mask, byte R, byte G, byte B)?)null;
+                ulong page = planner.NextPage(session.ZoneEaser.Work, nowTicks);
+                return page != 0 ? (page, (byte)0, (byte)0, (byte)0) : ((ulong Mask, byte R, byte G, byte B)?)null;
             }
             var work = session.StripEaser.Work;
             if (session.StripPaintedKnown
