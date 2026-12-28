@@ -1,8 +1,7 @@
-// What the screens talk to. Two implementations: the real one on the TV (service.ts and the
-// @ambilight/protocol ESP32 client, see index.ts) and an in-memory mock for a desktop browser
-// (mock.ts). Wire types come from @ambilight/protocol.
+// What the screens talk to. Two implementations: the real one on the TV (service.ts) and an
+// in-memory mock for a desktop browser (mock.ts). Wire types come from @ambilight/protocol.
 
-import type { Esp32Client, ServiceCaptureSettings, ServiceCommand, ServiceCommandResult, ServiceOutputs, ServiceStatus } from '@ambilight/protocol';
+import type { ServiceCaptureSettings, ServiceCommand, ServiceCommandResult, ServiceGoveeMode, ServiceOutputs, ServiceStatus } from '@ambilight/protocol';
 
 /** Whether the launcher can reach the service, and its last status. */
 export type ServiceLink =
@@ -20,10 +19,16 @@ export interface ServiceApi {
   requestStatus(): void;
   command(command: ServiceCommand): Promise<ServiceCommandResult>;
   /**
-   * `set-outputs`: turns the ESP32 / HyperHDR outputs on or off and sets the HyperHDR target,
-   * live; the service saves it on the TV. ok: false with the service's reason if it is invalid.
+   * `set-outputs`: the Govee panel settings, applied live where the output allows it; the
+   * service saves them on the TV. ok: false with the service's reason if they are invalid.
    */
   setOutputs(outputs: ServiceOutputs): Promise<ServiceCommandResult>;
+  /**
+   * `set-govee`: the Govee output's runtime mode (ambilight / manual / calibration).
+   * Runtime-only, never saved. ok: false with the service's reason if it is invalid or the
+   * output is off.
+   */
+  setGovee(mode: ServiceGoveeMode): Promise<ServiceCommandResult>;
   /**
    * `set-capture`: the capture delay, used from the next frame; the service saves it on the TV.
    * `delayMs: null` goes back to this TV's default. ok: false with the service's reason if invalid.
@@ -32,15 +37,6 @@ export interface ServiceApi {
   /** Launches the service (AppControl command=start), the old launcher's *Start*. */
   start(): Promise<void>;
 }
-
-/** The ESP32 HTTP API endpoints the launcher uses. */
-export type Esp32Controller = Pick<
-  Esp32Client,
-  'getStatus' | 'getConfig' | 'getMetrics' | 'savePower' | 'saveLeds' | 'saveMode' | 'identify' | 'saveCalibration' | 'previewCalibration'
->;
-
-/** The controller at `host` (an IPv4 address from status.esp32.hosts). */
-export type Esp32Api = (host: string) => Esp32Controller;
 
 export interface PlatformApi {
   /** The launcher's version from config.xml, null when unknown. */
@@ -52,6 +48,5 @@ export interface PlatformApi {
 
 export interface Backend {
   service: ServiceApi;
-  esp32: Esp32Api;
   platform: PlatformApi;
 }
