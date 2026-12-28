@@ -2616,3 +2616,243 @@ Artifact `tv-package` (default), `ambilight-tv-v1.14.0.wgt`,
 the goal's `files/` folder. Next step is Dalton's: install
 v1.14.0 (restarts the service), log receiver running, split test
 first, then the wheel.
+
+## v1.14.1 paint, fixed: complete sets (shipped 2026-12-28)
+
+### Why this build exists — v1.14.0's sessions split in two
+
+v1.14.0's first session was the breakthrough of the night, and its
+later sessions degenerated. Dalton's log (2026-12-28) is the
+evidence, session by session:
+
+- **04:33:13 — flawless.** Runtime 1.14.0; GoveeStatus 04:34:42
+  writes=815 writeAvgMs=2 writeMaxMs=8 abandons=1; 04:35:12 and
+  04:35:43 hold at avg 2, max 12, abandons 0. Zero disconnects.
+  Dalton's hue swap tracked "almost 1:1"; his video shows the glow
+  locked to the screen through a full hue cycle.
+- **04:52:05 — silent death.** The full startup block posts
+  (CaptureSettings, Runtime 1.14.0, Config, GoveeConnected,
+  CaptureStart, Frame #1, SideColors) — then NOTHING from the
+  service for 119 s: no status lines, no Resources lines from other
+  components, no disconnect. The next service line is a fresh
+  startup block at 04:54:04.
+- **04:54:04 — wedge storm.** First `GoveeWriteAbandoned` at
+  04:54:10 (kind=colour, outstanding 1320 ms); a HEARTBEAT abandons
+  at 04:54:11 (884 ms); the cluster guard fires at 04:54:13 (4
+  consecutive abandons → `GoveeDisconnected` "Govee write queue
+  jam"); the 04:54:16 reconnect does NOT cure it — abandons
+  continue every few seconds; GoveeStatus 04:54:46: writes=80
+  writeAvgMs=25 writeMaxMs=560 abandons=14. The content was
+  near-static (Frame #201 p0=(6,9,14), near-black sides).
+- **04:57:48 — the A/B.** Dalton reinstalled v1.13.0 (masked
+  frames): immediately clean (statuses avg 8 → 3 → 2, max 12,
+  ~1 abandon per window), same lamp and TV minutes later, and the
+  app stayed installed. The fault follows paint sessions, not the
+  TV, the lamp, or the install.
+
+Separately, Dalton watched the TV remove the 1.14.0 package from
+the Apps list repeatedly, mid-session, with Developer Mode still
+on ("It's like it's crashing and then deleting itself, idk, it
+didnt do this until this version"). **The deletion mechanism is
+UNPROVEN.** Nothing in this build claims to fix deletions; what
+the log proves is the jam/crash-loop behaviour above, and that is
+what this build fixes. If the platform was reacting to a
+misbehaving service, removing the misbehaviour is the fix we have;
+if it was not, the deletions will show it.
+
+A first design for this build — a paint circuit breaker that fell
+back to the masked planner when paint writes wedged — was
+**rejected by Dalton**: "if putting it to 1.14.1 is gonna
+reintroduce the lag, i dont want it. I want 1.14 fixed." The
+masked planner IS the laggy path to him (v1.13.0). So there is no
+breaker and no planner swap in this build: the deliverable is the
+paint build, fixed.
+
+### Investigation 1 — how the reference implementation paints
+
+theoryofchao/govee-tv-backlight-sync was re-read in full
+(`SyncService.java`, `Link.java`, `Protocol.java`):
+
+- **Granularity: per-page delta, like ours.** `follow()` builds all
+  pages via `Protocol.paint(colors)` each pass, then per page skips
+  it unless `changed(...)` — any channel of any segment in the page
+  differing by **>1 count**. Partial/dirty page sets are normal for
+  them; v1.14.0's page-level delta was not, by itself, a deviation.
+- **Emission discipline: the decisive difference.** All dirty pages
+  of one picture are sent **back-to-back in a single tight loop, in
+  page order**, each `link.send()` **synchronously awaited to stack
+  completion** (their `Link.write()` blocks on Android's
+  `onCharacteristicWrite`, 5 s timeout). NOTHING interleaves inside
+  a repaint: their keepalive `AA 01` power query is sent only AFTER
+  the page loop, and only when something was sent or 1 s elapsed.
+  Replies are actively consumed (3 queries in flight).
+- **Failure model:** any stuck/failed write throws → link dropped,
+  reconnect, `shown = null` → the next session repaints EVERYTHING.
+  An interrupted page sequence is treated as a dead link, never
+  resumed. (Works on Android because its write callback is
+  reliable; their measured regime: 14.4–19.4 updates/s, ~0.06 s
+  strip replies, one 206 s drop-free connection.)
+- Their `Protocol.paint()` frame layout is byte-identical to our
+  `GoveeProtocol.PaintPage` (page frame `33 05 15 04 <page+1>`, RGB
+  triples from byte 5, last page zero-padded).
+- One difference **noted, NOT adopted**: they send a one-time
+  `33 A3 00` frame ("no cross-fade between segments") before the
+  first paint of each follow session. It is unverified on the
+  H6098 (their lamp is an H2A41 on a different encryption family)
+  and nothing in the evidence implicates cross-fade; it stays out
+  until the lamp says otherwise.
+
+Our v1.14.0 emission, by contrast, could produce every violation
+of that discipline at once: on near-static content a LONE page
+went out with no set context; across drain passes, pages of one
+"repaint" could come from DIFFERENT snapshots (the writer took
+`pages[0]` per pass and re-planned); a heartbeat could interleave
+between pages of one set (the heartbeat is checked before colour
+in every drain pass); and a session could end mid-set with the
+set never completed.
+
+### Investigation 2 — crash/hang audit of our paint path
+
+`GoveePaintPlanner`, `GoveeProtocol.PaintPage`, and the writer
+integration were audited for the 04:52 signature (process death or
+hard hang after frame #1). **No managed crash or hang path was
+found.** `PaintPage` validates page ≥ 0 and payload length (1–12
+bytes, multiple of 3); the planner validates target length ==
+segmentCount×3 at Plan and slice length at Commit; 14 segments →
+pages of 4/4/4/2 are all exercised by the test suite. Every Govee
+thread loop is exception-wrapped — a drain exception routes to
+Drop, which logs `GoveeDisconnected`; the 04:52 log has no such
+line, and the silence covers OTHER components' periodic lines
+too. A removed package's process dies exactly like that: mid-line,
+all threads at once, nothing logged. The audit's conclusion is
+therefore narrow and honest: the code contains no path that
+produces the 04:52 death; the death's signature matches the
+package removals Dalton watched the TV perform. Because no crash
+path exists, there is no crash regression test in this build —
+the regression tests pin the emission defect below, which is the
+defect the code actually contains.
+
+### The mechanism (a model — labelled as one)
+
+The established, code-level defect is the partial/mixed set
+emission described above. The mechanism that connects it to the
+symptoms is a MODEL, consistent with every observation but not
+directly observed: the lamp assembles a repaint from a page
+SEQUENCE; partial, mixed, or interrupted sets leave its assembler
+waiting, which poisons later paint writes (they stop completing →
+abandons → the storm, heartbeats included, because the write queue
+is shared), while masked frames never engage the assembler and
+are unaffected. A fresh BLE reconnect does not clear lamp-side
+assembler state — which is why the 04:54:16 reconnect did not
+cure the storm, and why only a different frame family (v1.13.0's
+masked frames) or a fresh lamp state paints cleanly. The
+corroboration is the content split: the flawless 04:33 session was
+a hue sweep (every page dirty every repaint — every emission
+happened to be a complete set); the degenerate sessions ran on
+near-static content (partial sets). The reference implementation
+never emits a partial sequence and treats an interrupted one as a
+dead link — the same shape, arrived at independently.
+
+### What changed
+
+- **Complete page sets only** (`GoveePaintPlanner` rewritten). The
+  unit of emission is the SET: if any segment is unknown or differs
+  from its committed colour by more than the existing tolerance
+  (5), or the 5 s full-refresh cadence falls due, Plan LATCHES a
+  set — a snapshot of the current targets with every page owed —
+  and returns the set's remaining pages **in page order, always
+  from the snapshot**. A newer target arriving mid-set does not
+  rewrite the set being emitted; it is judged again once the set
+  completes. If nothing changed, nothing is emitted: the delta
+  test moved from page level to REPAINT level, so a still scene
+  still settles to zero writes. A set IS a full repaint, so the
+  refresh cadence is simply "a set at least every 5 s" (the old
+  per-page refresh-debt bitmask is gone).
+- **A mid-set abandon aborts the set.** `Uncommit` (the reap's
+  rollback) now also drops any latched set: after a mid-set
+  failure the next plan is a fresh, complete set from the newest
+  targets — never a resumption of a sequence the lamp may hold
+  half of.
+- **Session-start paint reset.** A fresh planner owes a reset
+  (`ResetOwed`, true at construction and after `Reset()`), and
+  **Plan returns nothing while it is owed** — the ordering is a
+  property of the planner, not a hope about the writer. The
+  writer's drain, after the power/brightness one-shots and before
+  the colour step, sends ONE masked whole-strip frame carrying the
+  current state's average colour (kind "colour" with the plain
+  frame as its abandon-retry, cap-exempt like the other one-shots)
+  and records it via `CommitUniform` — the frame paints every
+  segment that colour, so the reset IS a uniform commit. Every
+  session therefore starts the lamp's segment state from the
+  masked path, superseding whatever a previous session left
+  behind. (Optimistic commit-at-issue, the house discipline: if
+  the reset write itself is abandoned, its retry re-issues the
+  same frame; the books stay the lamp's truth once it lands.)
+- **Heartbeat deferral mid-set.** A heartbeat falling due while a
+  set is being emitted waits for the set boundary — unless it is a
+  full interval (2 s) overdue, in which case the link's ~10 s
+  patience outranks the set. Between sets the heartbeat keeps its
+  existing priority, so session upkeep is unchanged.
+- **`sets=` telemetry.** `GoveeWriteStats` counts latched sets;
+  the GoveeStatus line reports `sets=` alongside `writes=`. On the
+  14-segment layout a clean interval sits near writes ≈ sets×4;
+  writes running far ahead of that is abandon retries, not
+  repaints.
+- **Unchanged from v1.14.0:** paint frames and page layout, the
+  burst cap (≤4 colour writes per 100 ms slot = ≤10 sets/s), the
+  200 ms abandon bound, the cluster guard, the traffic watchdog,
+  the masked planner in-tree as the documented fallback, the
+  honest-status UI.
+
+### Tests
+
+`GoveePaintTests.cs` planner-semantics section rewritten for set
+discipline (frame-format vectors unchanged): reset owed at
+construction and Plan empty until it is recorded (the
+reset-precedes-first-set contract, pinned at the planner because
+GoveeBleOutput is Tizen-bound and outside the test compile set);
+first plan a complete set with exact per-page slices; one
+segment's change emits ALL 4 pages in order 0→3 carrying current
+targets; tolerance boundary (exactly 5 stays home, 6 emits a
+set); mid-set latch (remaining pages come from the snapshot, not
+newer targets; the newer targets latch a fresh set after);
+mid-set abandon aborts (next plan a fresh complete set); post-set
+abandon resends as a complete set, never a lone page (the
+v1.14.0 regression pin); refresh cadence (baseline set, nothing
+at +4999 ms, a complete set at +5000 ms); CommitUniform parity;
+Reset() re-arms the reset; 10-segment generality (3-page set).
+`GoveeWriterTests.cs` gains the sets counter drain checks. Local
+validation: API6 check build **0 warnings / 0 errors**; full
+suite **ALL TESTS PASSED**; protocol check clean; sync-versions
+--check clean. Byte-exact read-back verified on the three changed
+service files (GoveeZones.cs, GoveeBleOutput.cs, GoveeWriter.cs).
+
+### Retest protocol (Dalton)
+
+Repeat sessions are the gate — v1.14.0's first session was
+perfect and it still failed.
+
+1. Install v1.14.1, log receiver running. Hue test as before: the
+   glow should track like the 04:33 session did.
+2. **Then restart the app/TV or reinstall over it, and confirm
+   session 2 stays fast** — then do it again and confirm
+   **session 3** stays fast. Sessions 2 and 3 are what 1.14.0
+   failed.
+3. In the log, each GoveeStatus window should show `sets=` with
+   writes near sets×4 and writeAvgMs back at ~2. A session that
+   opens with the wedge-storm signature (abandons in the first
+   seconds, heartbeats included) falsifies the model — send the
+   log before reinstalling anything.
+
+### Ship record
+
+Eight content commits ending at **cd8ae2bb** ("release:
+v1.14.1"). Build run **52282925992** — conclusion **success**.
+https://github.com/panhead2016/tizen-os-ambilight-pangovee/actions/runs/52282925992
+Artifact `tv-package` (default), `ambilight-tv-v1.14.1.wgt`,
+**300,857 bytes**, SHA-256
+**92a13fde4c4118ba28bc2bdedf5ec914538edf422b7b41e7bcdc78489072848a**
+— verified against the artifact's SHA256SUMS-tv.txt and saved to
+the goal's `files/` folder. Next step is Dalton's: install
+v1.14.1 and run the retest protocol above — sessions 2 and 3 are
+the gate.
