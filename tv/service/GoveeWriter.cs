@@ -31,6 +31,9 @@ namespace Service
     // abandoned in place (its slot freed, its commit rolled back) instead
     // of costing the session, and only a CLUSTER of abandons with no
     // completions between them is treated as a dead stack (the guard).
+    // Since v1.12.0 the file also carries the colour interpolator: the
+    // working colours the writer plans from, eased toward the capture's
+    // targets so the strip glides between frames instead of stepping.
 
     // One desired strip state, published by the worker (planner side) and
     // consumed by the writer. Immutable: a state is never mutated after
@@ -347,5 +350,145 @@ namespace Service
         }
 
         public int Consecutive { get { lock (_gate) return _consecutive; } }
+    }
+
+    // The colour interpolator (v1.12.0): the pure easing the writer plans
+    // from, so the strip glides between capture frames instead of stepping
+    // between them.
+    //
+    // The capture delivers a new target roughly every 140 ms (~7 fps);
+    // until v1.11.0 the writer planned straight from the newest target,
+    // so the lamp jumped snapshot to snapshot — correct colours, visibly
+    // stepped (Dalton's "still laggy" on the v1.11.0 retest, whose
+    // freezes the abandon redesign had just killed). The interpolator
+    // sits between the target and the planner: it owns a WORKING colour
+    // per channel that chases the target, and the writer plans from the
+    // working colours, so what reaches the lamp is the chase itself — a
+    // stream of in-between colours.
+    //
+    // The chase is an exponential approach on a fixed tick: each tick a
+    // channel closes HALF the remaining distance to its target (minimum
+    // one count, never overshooting, each channel independent). Half
+    // sounds abrupt; the numbers say otherwise. The largest gap that
+    // glides at all is SnapDelta (below): from 96 counts the working
+    // colour is within the planner's send tolerance (5) in 5 ticks
+    // (125 ms — inside one capture interval) and exact in 8 (200 ms),
+    // passing through 5–8 distinct in-between colours where the old path
+    // showed one step. A quarter-step fraction was considered and
+    // rejected: its tail is the problem — the same 96-count gap needs
+    // ~15 ticks (~375 ms) to reach tolerance, a settle lag that would
+    // itself read as the trailing this build exists to end. Typical
+    // per-frame target movement on a sweep (~20–40 counts) settles
+    // within tolerance in 3–4 ticks (75–100 ms).
+    //
+    // Scene cuts SNAP: when a new target lands more than SnapDelta
+    // counts from the working colour on any channel of a segment, that
+    // segment's working colour jumps straight to the target — a hard
+    // cut stays a hard cut; only continuous motion glides. The test is
+    // per segment, so a cut that changes half the frame snaps that half.
+    // The threshold sits well above motion: at ~7 fps, moving a channel
+    // by 96 counts inside one capture interval means ramping full scale
+    // in ~0.38 s — faster than the sweeps and pans in test content or
+    // broadcasts (a hue wheel's fastest channel moves ≲30 counts per
+    // frame) — so motion never trips it; and a cut at or under the
+    // threshold glides for at most ~200 ms, the smaller the cut the less
+    // the glide can smear. The first target after construction snaps
+    // wholesale: a session's first paint is the target itself, never a
+    // glide in from black.
+    sealed class GoveeInterpolator
+    {
+        // The tick: one step per TickMs at most. It equals the writer's
+        // write-pacing floor (25 ms) on purpose — stepping faster than
+        // writes can be issued would compute colours the wire cannot
+        // carry; at the same rate, each tick's plan issues at the pacing
+        // rate and the next tick re-plans from the newest working colour.
+        public const int TickMs = 25;
+        public const int SnapDelta = 96;
+
+        private readonly int _channelsPerSegment;
+        private readonly byte[] _work;
+        private readonly byte[] _target;
+        private bool _hasTarget;
+
+        public GoveeInterpolator(int channelCount, int channelsPerSegment)
+        {
+            if (channelCount < 1) throw new ArgumentOutOfRangeException(nameof(channelCount));
+            if (channelsPerSegment < 1 || channelCount % channelsPerSegment != 0)
+                throw new ArgumentOutOfRangeException(nameof(channelsPerSegment));
+            _channelsPerSegment = channelsPerSegment;
+            _work = new byte[channelCount];
+            _target = new byte[channelCount];
+        }
+
+        // The working colours, in the same layout as the targets. The
+        // writer hands this array to the zone planner as its plan input;
+        // it is mutated only by SetTargets / Step, on the writer thread.
+        public byte[] Work => _work;
+
+        // True when there is nothing to chase: no target yet, or the
+        // working colours have arrived. A settled interpolator is the
+        // writer's quiet state — no ticks, and no writes beyond the
+        // heartbeat and the planner's periodic refresh.
+        public bool Settled
+        {
+            get
+            {
+                if (!_hasTarget) return true;
+                for (int i = 0; i < _work.Length; i++)
+                    if (_work[i] != _target[i]) return false;
+                return true;
+            }
+        }
+
+        // Aim at new target colours (same length as the working array).
+        // Segments whose target jumped by more than SnapDelta from the
+        // working colour snap to it (see the class comment); the rest
+        // keep their working colour and glide from where they are — a
+        // retarget mid-glide never teleports a gliding segment.
+        public void SetTargets(byte[] targets)
+        {
+            if (targets == null || targets.Length != _work.Length)
+                throw new ArgumentException($"expected {_work.Length} target bytes", nameof(targets));
+            if (!_hasTarget)
+            {
+                Array.Copy(targets, _work, targets.Length);
+                Array.Copy(targets, _target, targets.Length);
+                _hasTarget = true;
+                return;
+            }
+            Array.Copy(targets, _target, targets.Length);
+            for (int seg = 0; seg < _work.Length; seg += _channelsPerSegment)
+            {
+                int maxDelta = 0;
+                for (int c = 0; c < _channelsPerSegment; c++)
+                {
+                    int d = Math.Abs(_target[seg + c] - _work[seg + c]);
+                    if (d > maxDelta) maxDelta = d;
+                }
+                if (maxDelta <= SnapDelta) continue;
+                for (int c = 0; c < _channelsPerSegment; c++)
+                    _work[seg + c] = _target[seg + c];
+            }
+        }
+
+        // Advance every channel one tick toward its target. Returns true
+        // when at least one channel moved — the writer counts those
+        // ticks as the interpolation stream's rate (the GoveeStatus
+        // line's interp= figure).
+        public bool Step()
+        {
+            if (!_hasTarget) return false;
+            bool moved = false;
+            for (int i = 0; i < _work.Length; i++)
+            {
+                int delta = _target[i] - _work[i];
+                if (delta == 0) continue;
+                int step = delta / 2;
+                if (step == 0) step = delta > 0 ? 1 : -1;
+                _work[i] = (byte)(_work[i] + step);
+                moved = true;
+            }
+            return moved;
+        }
     }
 }
