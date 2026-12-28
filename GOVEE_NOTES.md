@@ -1210,3 +1210,129 @@ https://github.com/panhead2016/tizen-os-ambilight-pangovee/actions/runs/52245560
 `files/` folder. Next step is Dalton's: install it, run the split
 red/blue orientation check in the retest section above, and watch the
 stall rate in the log.
+
+## v1.8.1 write timeout + honest status (2026-12-28)
+
+Two changes: one in the service's write path (a measured experiment), one
+in how the app presents the Govee state. Zones, pacing, the watchdog, the
+heartbeat and the encrypted session are exactly v1.8.0's.
+
+### The write-timeout experiment (service)
+
+v1.8.0 on the TV: zones work and the session holds, but the stall
+persisted at ~1 drop/minute (log 2026-12-28: connected 01:17:28;
+"GATT write did not complete within 3000 ms" at 01:18:25, 01:19:39,
+01:20:36; each healed by reconnect in 2–5 s). The 40 ms pacing did not
+change the rate. The question the 3 s bound could never answer: were
+those writes lost, or merely late? A bound can only declare death — it
+cannot observe a completion that arrives after it.
+
+- **`WriteTimeoutMs` 3000 → 6000** (`GoveeBleOutput.cs`). It is the one
+  constant behind both bounded packet writes — `WritePacket` and the
+  CCCD subscribe write in `Connect()` share it via `GoveeTaskWait` —
+  and the change is scoped to exactly those two. The handshake's own
+  waits keep their semantics and values (`HandshakeTimeoutMs` 6 s fatal
+  for the session-key reply, `HandshakeConfirmTimeoutMs` 1 s non-fatal),
+  as do the connect/scan/read waits.
+- **Why 6 s:** twice the old bound, and still below both backstops —
+  the watchdog's 10 s stall threshold and the lamp's ~10–11 s
+  quiet-link patience — so a truly dead write still unwedges before
+  either fires. If the stack completes the stalled population at
+  3–6 s, the drops become invisible hiccups (a colour frame lands late;
+  the zone planner's next tick corrects it).
+- **Slow-write telemetry:** `WritePacket` now times every write; a
+  completion slower than `SlowWriteLogMs` (1000 ms) logs
+  **`GoveeSlowWrite`** with `latencyMs` and the packet kind — colour /
+  heartbeat / power / brightness / handshake, classified from the
+  plaintext frame before encryption (`PacketKind`) — and the CCCD
+  subscribe write is timed the same way (`kind=subscribe`). Healthy
+  no-response writes complete in milliseconds, so the log stays silent
+  in health and speaks exactly when the stack struggles.
+- No test references `WriteTimeoutMs` (it lives in the Tizen-dependent
+  output, outside the test project's compile set; grep-verified). The
+  bounded-wait mechanism itself stays covered by the `GoveeTaskWait`
+  checks in `GoveeWatchdogTests.cs`, which pass a timeout as an
+  argument and are unchanged.
+
+**What the retest measures:** ~5 minutes of bright video. Count the
+"did not complete" drops (now at the 6000 ms bound) against v1.8.0's
+~1/minute, and read the `GoveeSlowWrite` latencies. Decisive either
+way: slow writes logged at 3–6 s with no drops = the writes were late
+and the experiment worked; no slow writes and drops at the new bound =
+the writes truly never complete, the extra 3 s only lengthens each
+freeze, and the next lever is the write rate, not patience.
+
+### stateSince + the reconnect grace (service status, schema, app)
+
+Dalton, on v1.8.0: "make the UI better in the app. Still gives errors on
+the home screen and stuff." The Home error was mostly cosmetic
+dishonesty, not new failures: every ~1-minute stall blip (drop →
+2–5 s → reconnected) presented as a red **Error** on Home/Outputs for
+its whole duration — and worse, the Outputs card's error paragraph
+rendered whenever `lastError` was set, and the service never clears
+`lastError` on a heal, so a single stall left a permanent red alert on
+a working card.
+
+- **Service:** the govee status gains **`stateSince`** — epoch ms of
+  the last connection-state change. `MarkStateChanged()` runs at output
+  start, at session established (the `GoveeConnected` point in
+  `Connect()`), in `Drop()`, and in the connection-state handler when
+  the current client's link drops — the link-death instant, marked even
+  when the worker is the thing stuck. It is deliberately **not**
+  refreshed by `ScheduleReconnect`: a retry while already disconnected
+  is not a state change, and refreshing it would keep a genuine outage
+  inside the grace window forever.
+- **Schema/types:** `stateSince` added to `GoveeOutputEnabled`
+  (properties + required, mirroring how `zones` was added in 1.8.0;
+  the description notes services older than 1.8.1 lack it); the
+  generated types were regenerated with the protocol gen.
+- **App wording** (`goveeRow` in `tv/app/src/status.ts`, the one helper
+  Home, Outputs and Diagnostics all share): a disconnected state with
+  a recorded error — or a known address — younger than **30 s**
+  (`GOVEE_RECONNECT_GRACE_MS`) now presents as **Reconnecting** (warn
+  pill; detail is device + session, no error text). At 30 s or older
+  it escalates to **Error** with the `lastError` text, exactly as
+  before. A status without `stateSince` (older service) falls back to
+  the pre-1.8.1 behaviour. The grace never pre-empts **Searching**:
+  with nothing found yet and no error recorded, the row still says
+  Searching.
+- **Outputs card:** the red error paragraph now renders only when the
+  row's verdict is Error, not whenever `lastError` is set — history no
+  longer poses as state. Diagnostics keeps its factual "Last error"
+  fact row (it is the detail surface; its StatusLine follows the same
+  grace). The desktop-preview mock carries `stateSince` (the status'
+  build time), so the preview's connected state renders as before.
+  The v1.7.1 layout (full-width card, six-fact grid) is unchanged —
+  this pass refines the wording and the error surfacing, not the
+  layout.
+
+Before → after for the canonical blip (stall at t, healed at t+4 s):
+before — Home and Outputs pills red "Error", Outputs also showing the
+red error paragraph, which then stayed forever; after — pill amber
+"Reconnecting" for the blip's seconds, then green "Connected", and no
+error paragraph at any point. For a real outage (lamp off):
+Reconnecting for the first 30 s, then Error with the reason, on all
+three surfaces.
+
+### Validation (local, before pushing)
+
+API6 check build 0 warnings / 0 errors (warnaserror); full test suite
+ALL TESTS PASSED; protocol check clean ("generated files are up to
+date; constants.json and 33 fixtures are valid"); TV app
+`tsc --noEmit && vite build` clean. Version 1.8.1 via package.json +
+sync-versions (`--check` clean).
+
+Shipped: pushed as nine content commits ending at `ab135d56`
+(package.json "release: v1.8.1"); `GoveeBleOutput.cs` (46,734 bytes)
+and `tv/app/src/status.ts` verified byte-exact on read-back. Build run
+https://github.com/panhead2016/tizen-os-ambilight-pangovee/actions/runs/52248193110
+— conclusion **success**. Default `tv-package` artifact:
+`ambilight-tv-v1.8.1.wgt`, 294,988 bytes, SHA-256
+`18e41a810bd6f308e0791dfe3ffa6960e546627fd96d3283f76ff7c0f31e56af`
+(matched the artifact's own SHA256SUMS-tv.txt), saved to the goal's
+`files/` folder. Next step is Dalton's: install v1.8.1 (restarts the
+service), log receiver running, ~5 minutes of bright video — then the
+log answers both questions: the "did not complete" drop count at the
+6 s bound (vs. v1.8.0's ~1/minute) with any `GoveeSlowWrite` latencies
+beside it, and a Home screen that says Reconnecting through a blip
+instead of Error.
