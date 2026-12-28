@@ -9,10 +9,14 @@
 // outstanding past the bound (freeing its slot and handing back the
 // descriptor the caller rolls its commit back with), while the cluster
 // guard tells a jammed stack (consecutive abandons, no completions)
-// from the background per-write roulette (isolated abandons). The
-// threading itself — continuations, teardown with writes in flight —
-// is hardware-proven only; what is tested here is the bookkeeping it
-// relies on.
+// from the background per-write roulette (isolated abandons); and —
+// since v1.12.0 — the colour interpolator's easing arithmetic: the
+// convergence the design promises (within the send tolerance in 5
+// steps from the largest gliding gap, exact in 8), the scene-cut snap
+// boundary at SnapDelta, and per-segment / per-channel independence.
+// The threading itself — continuations, teardown with writes in
+// flight — is hardware-proven only; what is tested here is the
+// bookkeeping it relies on.
 using System;
 
 namespace Service
@@ -152,6 +156,120 @@ namespace Service
             Check(winMid == 2, "guard: the window counts the abandons inside it");
             window.RecordAbandon(t0 + GoveeAbandonGuard.WindowMs + 1, out _, out int winLate);
             Check(winLate == 2, "guard: an abandon older than the window ages out of the count");
+
+            // ---- the interpolator (v1.12.0): the working colours chase
+            // the target on a fixed tick — half the remaining gap per
+            // step, minimum one count, never overshooting — so the lamp
+            // is sent in-between colours instead of stepping between
+            // capture snapshots; a per-segment jump past SnapDelta is a
+            // scene cut and snaps. The vectors below are the arithmetic
+            // the GOVEE_NOTES design states, pinned exactly.
+
+            // No target yet: settled at nothing, a step is a no-op.
+            var fresh = new GoveeInterpolator(3, 3);
+            Check(fresh.Settled && !fresh.Step() && fresh.Work[0] == 0 && fresh.Work[1] == 0 && fresh.Work[2] == 0,
+                "interp: a fresh easer is settled and does not move");
+
+            // The first target snaps wholesale — a session's first paint
+            // is the target itself, never a glide in from black.
+            fresh.SetTargets(new byte[] { 10, 200, 30 });
+            Check(fresh.Work[0] == 10 && fresh.Work[1] == 200 && fresh.Work[2] == 30 && fresh.Settled && !fresh.Step(),
+                "interp: the first target snaps (work == target, settled)");
+
+            // Convergence from the largest gap that glides (SnapDelta
+            // itself does NOT snap — the test is strictly greater):
+            // 0 → 96 closes 48, 24, 12, 6, 3, 1, 1, 1 — within the
+            // planner's tolerance (5) after 5 steps, exact after 8.
+            var glide = new GoveeInterpolator(3, 3);
+            glide.SetTargets(new byte[] { 0, 0, 0 });
+            glide.SetTargets(new byte[] { 96, 0, 0 });
+            Check(glide.Work[0] == 0 && !glide.Settled,
+                "interp: a jump of exactly SnapDelta glides (no snap)");
+            Check(glide.Step() && glide.Work[0] == 48, "interp: the first step closes half the gap");
+            glide.Step(); glide.Step(); glide.Step(); glide.Step();
+            Check(glide.Work[0] == 93 && Math.Abs(glide.Work[0] - 96) <= GoveeZonePlanner.ColourTolerance,
+                "interp: within the send tolerance after 5 steps (125 ms)");
+            glide.Step(); glide.Step(); glide.Step();
+            Check(glide.Work[0] == 96 && glide.Settled && !glide.Step(),
+                "interp: exact after 8 steps (200 ms), then settled and still");
+
+            // Downward glides mirror upward ones and never overshoot:
+            // 200 → 120 closes -40, -20, -10, -5, -2, -1, -1, -1.
+            var down = new GoveeInterpolator(3, 3);
+            down.SetTargets(new byte[] { 200, 0, 0 });
+            down.SetTargets(new byte[] { 120, 0, 0 });
+            bool monotone = true;
+            int previous = 200;
+            for (int i = 0; i < 8; i++)
+            {
+                down.Step();
+                if (down.Work[0] > previous || down.Work[0] < 120) monotone = false;
+                previous = down.Work[0];
+            }
+            Check(monotone && down.Work[0] == 120 && down.Settled,
+                "interp: a downward glide is monotone, never overshoots, and lands exact");
+
+            // The snap boundary: one count past SnapDelta snaps.
+            var cut = new GoveeInterpolator(3, 3);
+            cut.SetTargets(new byte[] { 10, 10, 10 });
+            cut.SetTargets(new byte[] { 106, 10, 10 });
+            Check(cut.Work[0] == 10 && !cut.Settled, "interp: a 96-count jump still glides");
+            cut.SetTargets(new byte[] { 107, 10, 10 });
+            Check(cut.Work[0] == 107 && cut.Settled, "interp: a 97-count jump snaps straight to the target");
+
+            // Per-SEGMENT independence: in one SetTargets, the segment
+            // whose target jumped past the threshold snaps while its
+            // neighbour glides from where it was.
+            var segments = new GoveeInterpolator(6, 3);
+            segments.SetTargets(new byte[] { 0, 0, 0, 0, 0, 0 });
+            segments.SetTargets(new byte[] { 200, 0, 0, 40, 0, 0 });
+            Check(segments.Work[0] == 200 && segments.Work[3] == 0,
+                "interp: the snap is per segment (segment 0 snapped, segment 1 still at its working colour)");
+            segments.Step();
+            Check(segments.Work[0] == 200 && segments.Work[3] == 20,
+                "interp: the gliding segment steps toward its target, the snapped one stays");
+
+            // Per-CHANNEL independence: channels chase on their own
+            // schedules; a channel already at target never moves.
+            // (0,50,90) → (90,50,30): steps give (45,50,60), (67,50,45),
+            // and all three land exact by step 8.
+            var channels = new GoveeInterpolator(3, 3);
+            channels.SetTargets(new byte[] { 0, 50, 90 });
+            channels.SetTargets(new byte[] { 90, 50, 30 });
+            channels.Step();
+            Check(channels.Work[0] == 45 && channels.Work[1] == 50 && channels.Work[2] == 60,
+                "interp: channels step independently (the at-target channel does not move)");
+            channels.Step();
+            Check(channels.Work[0] == 67 && channels.Work[1] == 50 && channels.Work[2] == 45 && !channels.Settled,
+                "interp: each channel closes half its own remaining gap");
+            for (int i = 0; i < 6; i++) channels.Step();
+            Check(channels.Work[0] == 90 && channels.Work[1] == 50 && channels.Work[2] == 30 && channels.Settled,
+                "interp: all channels land exact and the easer settles");
+
+            // A retarget mid-glide redirects from the working colour —
+            // no teleport — unless the new target is a scene cut away.
+            var redirect = new GoveeInterpolator(3, 3);
+            redirect.SetTargets(new byte[] { 0, 0, 0 });
+            redirect.SetTargets(new byte[] { 90, 0, 0 });
+            redirect.Step(); redirect.Step();
+            Check(redirect.Work[0] == 67, "interp: mid-glide the working colour is between the old colours");
+            redirect.SetTargets(new byte[] { 20, 0, 0 });
+            Check(redirect.Work[0] == 67, "interp: a mid-glide retarget does not teleport the working colour");
+            redirect.Step();
+            Check(redirect.Work[0] == 44, "interp: the glide reverses from where it was");
+            redirect.SetTargets(new byte[] { 200, 0, 0 });
+            Check(redirect.Work[0] == 200 && redirect.Settled,
+                "interp: a mid-glide retarget past SnapDelta snaps (a cut is a cut, even mid-glide)");
+
+            // The zones-size easer (14 segments × 3) constructs and its
+            // first target snaps, like the strip-size one.
+            var zones = new GoveeInterpolator(GoveeZoneMap.LayoutSegments * 3, 3);
+            var ramp = new byte[GoveeZoneMap.LayoutSegments * 3];
+            for (int i = 0; i < ramp.Length; i++) ramp[i] = (byte)(i * 5);
+            zones.SetTargets(ramp);
+            bool rampOk = zones.Settled;
+            for (int i = 0; i < ramp.Length; i++) if (zones.Work[i] != ramp[i]) rampOk = false;
+            Check(rampOk, "interp: the 14-segment easer takes its first target whole");
         }
     }
 }
