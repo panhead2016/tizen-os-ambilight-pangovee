@@ -258,6 +258,15 @@ namespace Service
             return fallback;
         }
 
+        internal static double GetDouble(JsonElement obj, string name, double fallback, double min, double max, string section, List<string> warnings, ref bool valid)
+        {
+            if (!obj.TryGetProperty(name, out var v)) return fallback;
+            if (v.ValueKind == JsonValueKind.Number && v.TryGetDouble(out double n) && n >= min && n <= max) return n;
+            warnings.Add(Invariant($"{section}.{name} must be a number {min}..{max}"));
+            valid = false;
+            return fallback;
+        }
+
         internal static string GetString(JsonElement obj, string name, string fallback, string section, List<string> warnings, ref bool valid)
         {
             if (!obj.TryGetProperty(name, out var v)) return fallback;
@@ -356,10 +365,27 @@ namespace Service
         public int ZoneStart { get; internal set; } = 11;
         public bool ZoneFlip { get; internal set; }
 
+        // Colour treatment (v1.14.2, GoveeColour.cs). SatBoost is the
+        // push factor of the saturation transform ported from
+        // theoryofchao/govee-tv-backlight-sync's Picture.finish():
+        // the default 1.4 is the factor their averaging path runs;
+        // their vivid path runs 1.8 / 2.6 after a per-pixel
+        // strongest-hue selection our pre-averaged samples cannot
+        // reproduce (see GoveeColour.cs). 1.0 is a true off (no
+        // push, no dark-lift); below 1 pulls colours toward grey.
+        public double SatBoost { get; internal set; } = GoveeColourFinish.DefaultBoost;
+        // The subtitle filter (v1.14.2, GoveeColour.cs): hold the
+        // bottom capture samples at their settled colour through a
+        // subtitle flash (brief, near-white, in a dark scene) so
+        // dialogue stops flashing the bottom of the strip. On by
+        // default; false restores the raw samples exactly.
+        public bool SubtitleFilter { get; internal set; } = true;
+
         public bool SameAs(GoveeSettings other) =>
             other != null && Enabled == other.Enabled && NamePrefix == other.NamePrefix
             && Address == other.Address && Brightness == other.Brightness && SegmentCount == other.SegmentCount
-            && Encryption == other.Encryption && ZoneStart == other.ZoneStart && ZoneFlip == other.ZoneFlip;
+            && Encryption == other.Encryption && ZoneStart == other.ZoneStart && ZoneFlip == other.ZoneFlip
+            && SatBoost == other.SatBoost && SubtitleFilter == other.SubtitleFilter;
 
         internal GoveeSettings Copy() => new GoveeSettings
         {
@@ -371,6 +397,8 @@ namespace Service
             Encryption = Encryption,
             ZoneStart = ZoneStart,
             ZoneFlip = ZoneFlip,
+            SatBoost = SatBoost,
+            SubtitleFilter = SubtitleFilter,
         };
 
         // Lenient parse of res/ambilight.json's govee section.
@@ -391,6 +419,8 @@ namespace Service
             s.SegmentCount = OutputConfig.GetInt(obj, "segmentCount", s.SegmentCount, 1, GoveeProtocol.MaxSegmentsInColourMask, "govee", warnings, ref valid);
             s.ZoneStart = OutputConfig.GetInt(obj, "zoneStart", s.ZoneStart, 0, GoveeZoneMap.LayoutSegments - 1, "govee", warnings, ref valid);
             s.ZoneFlip = OutputConfig.GetBool(obj, "zoneFlip", false, "govee", warnings);
+            s.SatBoost = OutputConfig.GetDouble(obj, "satBoost", s.SatBoost, 0.5, 3.0, "govee", warnings, ref valid);
+            s.SubtitleFilter = OutputConfig.GetBool(obj, "subtitleFilter", true, "govee", warnings);
             string encryption = OutputConfig.GetString(obj, "encryption", "", "govee", warnings, ref valid);
             switch ((encryption ?? "").Trim().ToLowerInvariant())
             {
