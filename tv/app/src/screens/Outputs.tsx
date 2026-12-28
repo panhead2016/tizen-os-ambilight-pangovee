@@ -376,6 +376,7 @@ export function Outputs(p: ScreenProps) {
                 <div><dt>Device</dt><dd class="ui-num">{gov.deviceName ?? gov.target}</dd></div>
                 <div><dt>Address</dt><dd class="ui-num">{gov.deviceAddress ?? '—'}</dd></div>
                 <div><dt>Session</dt><dd class="ui-num">{gov.session === 'aes_rc4_psk' ? 'aes_rc4_psk · encrypted' : 'none · plaintext'}</dd></div>
+                <div><dt>Zones</dt><dd class="ui-num">{gov.zones > 0 ? `${gov.zones} segments` : 'Whole strip'}</dd></div>
                 <div><dt>Frames sent</dt><dd class="ui-num">{gov.framesSent} · {gov.writeErrors} failed</dd></div>
                 <div><dt>Notifications</dt><dd class="ui-num">{gov.notifications}</dd></div>
               </dl>
