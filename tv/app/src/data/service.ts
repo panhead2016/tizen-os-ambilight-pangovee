@@ -7,7 +7,7 @@
 
 import {
   type MessagePortDataItem, type ServiceCommandResult, type ServiceReply,
-  buildCommandRequest, buildSetCaptureRequest, buildSetOutputsRequest, buildStatusRequest, constants, parseServiceReply,
+  buildCommandRequest, buildSetCaptureRequest, buildSetGoveeRequest, buildSetOutputsRequest, buildStatusRequest, constants, parseServiceReply,
 } from '@ambilight/protocol';
 import type { ServiceApi, ServiceLink } from './api';
 
@@ -130,6 +130,7 @@ export function createServiceClient(tz: TizenApi.Tizen): ServiceApi {
 
     command: (command) => send((id) => buildCommandRequest(command, { id })),
     setOutputs: (outputs) => send((id) => buildSetOutputsRequest(outputs, { id })),
+    setGovee: (mode) => send((id) => buildSetGoveeRequest(mode, { id })),
     setCapture: (capture) => send((id) => buildSetCaptureRequest(capture, { id })),
 
     start() {
