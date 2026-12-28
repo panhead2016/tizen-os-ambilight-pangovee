@@ -1,8 +1,6 @@
 <!--
-  Tests for the parts of tv/service that don't depend on Tizen: edge-image synthesis,
-  HyperHDR FlatBuffers encoding, output config parsing and saving, status JSON, launcher
-  commands, capture pause / resume / retries, video-plane and screen-capture sampling, parallel captures and the frame arbiter, the crash guard, and (with -e2e) a live session against a real
-  HyperHDR server. Also writes the service's real status / command JSON to out/contract for
+  Tests for the parts of tv/service that don't depend on Tizen: output config parsing and saving, status JSON, launcher
+  commands, capture pause / resume / retries, video-plane and screen-capture sampling, parallel captures and the frame arbiter, and the crash guard. Also writes the service's real status / command JSON to out/contract for
   CI to validate against protocol/schemas. Run by CI; see .github/workflows/build.yml.
 -->
 <Project Sdk="Microsoft.NET.Sdk">
@@ -20,11 +18,7 @@
     <Compile Include="Program.cs" />
     <Compile Include="../../../tv/service/Config.cs" />
     <Compile Include="../../../tv/service/Discovery.cs" />
-    <Compile Include="../../../tv/service/Esp32Output.cs" />
     <Compile Include="../../../tv/service/EdgeFrame.cs" />
-    <Compile Include="../../../tv/service/EdgeImage.cs" />
-    <Compile Include="../../../tv/service/HyperHdrProtocol.cs" />
-    <Compile Include="../../../tv/service/HyperHdrOutput.cs" />
     <Compile Include="../../../tv/service/OutputConfig.cs" />
     <Compile Include="../../../tv/service/GoveeProtocol.cs" />
     <Compile Include="../../../tv/service/GoveeCrypto.cs" />
@@ -32,6 +26,7 @@
     <Compile Include="../../../tv/service/GoveeZones.cs" />
     <Compile Include="../../../tv/service/GoveeColour.cs" />
     <Compile Include="../../../tv/service/GoveeWriter.cs" />
+    <Compile Include="../../../tv/service/GoveeMode.cs" />
     <Compile Include="../../../tv/service/CaptureSettings.cs" />
     <Compile Include="../../../tv/service/SettingsFile.cs" />
     <Compile Include="../../../tv/service/ServiceStatus.cs" />
@@ -44,21 +39,16 @@
     <Compile Include="../../../tv/service/VideoPlaneCapture.cs" />
     <Compile Include="../../../tv/service/CrashGuard.cs" />
     <Compile Include="../../../tv/service/PictureFrame.cs" />
-    <Compile Include="../../../tv/service/HyperHdrFeed.cs" />
     <Compile Include="GoveeCryptoTests.cs" />
     <Compile Include="GoveeWatchdogTests.cs" />
     <Compile Include="GoveeZonesTests.cs" />
     <Compile Include="GoveePaintTests.cs" />
     <Compile Include="GoveeColourTests.cs" />
     <Compile Include="GoveeWriterTests.cs" />
+    <Compile Include="GoveePanelTests.cs" />
     <Compile Include="VideoPlaneTests.cs" />
     <Compile Include="ParallelCaptureTests.cs" />
     <Compile Include="ScreenCaptureTests.cs" />
-    <Compile Include="FullFrameTests.cs" />
-  </ItemGroup>
-
-  <ItemGroup>
-    <PackageReference Include="Google.FlatBuffers" Version="25.2.10" />
   </ItemGroup>
 
 </Project>
