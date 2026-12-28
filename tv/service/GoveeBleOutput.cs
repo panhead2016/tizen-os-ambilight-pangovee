@@ -35,8 +35,12 @@ namespace Service
     // hardware 2026-12-28) the output sends per-segment zones — since
     // v1.14.0 as PAINT frames (0x15 sub-op 4: four segments' exact colours
     // per frame, paged — a repaint is always 4 writes; GoveeZones.cs's
-    // GoveePaintPlanner and GoveeProtocol.PaintPage), delta-only with a
-    // periodic full refresh. v1.8.0–v1.13.0 sent one masked static-colour
+    // GoveePaintPlanner and GoveeProtocol.PaintPage). Since v1.14.1 a
+    // repaint is emitted as a COMPLETE SET — all pages, in order, from
+    // one latched snapshot, whenever any segment moved past tolerance —
+    // where v1.14.0's page-level delta emitted partial sets and the
+    // later sessions degenerated (see the planner's comment and
+    // GOVEE_NOTES v1.14.1). v1.8.0–v1.13.0 sent one masked static-colour
     // frame per group of segments sharing a colour instead; that planner
     // (GoveeZonePlanner) stays in the tree as the documented fallback if
     // the lamp rejects paint. Any other segment count keeps the first-cut
@@ -459,15 +463,20 @@ namespace Service
                     // passes that found a colour group ready to send but
                     // the cap's slot closed — the cap's fingerprint, read
                     // against writes= (it replaces v1.12.0's interp=,
-                    // whose stream no longer exists).
+                    // whose stream no longer exists). Since v1.14.1 it
+                    // also carries the interval's paint SETS (sets=):
+                    // complete repaints the planner latched — read
+                    // against writes=, a clean interval sits near
+                    // sets×4 writes on the 14-segment layout.
                     long statusNow = Environment.TickCount64;
                     if (statusNow >= _nextStatusLogTicks)
                     {
                         _nextStatusLogTicks = statusNow + StatusLogIntervalMs;
                         long lastNotification = Interlocked.Read(ref _lastNotificationTicks);
                         _writeStats.Drain(out long writeCount, out long writeAvgMs, out long writeMaxMs, out long abandons);
+                        long sets = _writeStats.DrainSets();
                         long capped = Interlocked.Exchange(ref _colourCapped, 0);
-                        _log("GoveeStatus", Invariant($"frames={Interlocked.Read(ref _framesSent)} notifications={Interlocked.Read(ref _notifications)} lastAckAgeMs={(lastNotification == 0 ? -1 : statusNow - lastNotification)} writes={writeCount} writeAvgMs={writeAvgMs} writeMaxMs={writeMaxMs} abandons={abandons} capped={capped} session={(_settings.UseEncryption ? GoveeSettings.EncryptionAesRc4Psk : GoveeSettings.EncryptionNone)}"));
+                        _log("GoveeStatus", Invariant($"frames={Interlocked.Read(ref _framesSent)} notifications={Interlocked.Read(ref _notifications)} lastAckAgeMs={(lastNotification == 0 ? -1 : statusNow - lastNotification)} writes={writeCount} writeAvgMs={writeAvgMs} writeMaxMs={writeMaxMs} abandons={abandons} capped={capped} sets={sets} session={(_settings.UseEncryption ? GoveeSettings.EncryptionAesRc4Psk : GoveeSettings.EncryptionNone)}"));
                     }
 
                     // Every offered frame becomes the newest desired state
@@ -728,13 +737,29 @@ namespace Service
         // repaint bursts (up to MaxBurst colour writes per slot),
         // because the zone path's unit of work is now a PAINT page
         // and a repaint is a fixed 4 of them: a burst carries a whole
-        // repaint, the pages re-planned between writes from whatever
-        // state is newest (a page that finds the burst spent and the
-        // slot closed is not queued — the next slot re-plans, so the
-        // cap sheds superseded intermediate states and nothing stale
-        // is ever drained). A plan that comes back empty ends the
-        // burst early (EndBurst): the repaint is done, and its
-        // leftover room does not leak into the next one.
+        // repaint, the pages re-planned between writes (in v1.14.0
+        // from whatever state was newest; since v1.14.1 from the
+        // repaint's latched set — see below). A plan that comes back
+        // empty ends the burst early (EndBurst): the repaint is done,
+        // and its leftover room does not leak into the next one.
+        //
+        // v1.14.1 changes what "the next page" means: the paint
+        // planner latches a repaint as a SET (see GoveePaintPlanner),
+        // so the per-pass re-plan returns the set's remaining pages
+        // from its snapshot — the newest state is judged at set
+        // boundaries, not between a set's pages, and a set that finds
+        // the burst spent mid-way resumes at the next slot with the
+        // SAME pages, so a repaint's page sequence is never mixed
+        // with a newer picture's. (An abandon mid-set aborts it: the
+        // next plan is a fresh complete set, never a resumption.)
+        // Two orderings in the pass below serve the same discipline:
+        // the session-start paint reset — one masked whole-strip
+        // frame, issued after the one-shots and before the first set;
+        // the planner emits no pages until it is recorded — and the
+        // heartbeat's mid-set deferral: a beat falling due while a
+        // set is being emitted waits for the set boundary, unless it
+        // is a full interval overdue, in which case the link's ~10 s
+        // patience outranks the set.
         //
         // Nothing here waits for a write to complete. When the in-flight
         // budget is exhausted the pass simply ends; the next completion
@@ -768,9 +793,19 @@ namespace Service
 
                 if (session.Cipher != null && now >= session.NextHeartbeatTicks)
                 {
-                    if (!TryIssue(session, GoveeProtocol.Heartbeat(), "heartbeat")) return;
-                    session.NextHeartbeatTicks = Environment.TickCount64 + HeartbeatIntervalMs;
-                    continue;
+                    // Mid-set deferral (v1.14.1): while a paint set is
+                    // being emitted, its pages go out uninterrupted —
+                    // a heartbeat that falls due waits for the set
+                    // boundary. A beat a full interval overdue is
+                    // served anyway: the link's ~10 s patience
+                    // outranks any set, and a set is four writes.
+                    bool setInProgress = session.PaintPlanner != null && session.PaintPlanner.SetInProgress;
+                    if (!setInProgress || now - session.NextHeartbeatTicks >= HeartbeatIntervalMs)
+                    {
+                        if (!TryIssue(session, GoveeProtocol.Heartbeat(), "heartbeat")) return;
+                        session.NextHeartbeatTicks = Environment.TickCount64 + HeartbeatIntervalMs;
+                        continue;
+                    }
                 }
 
                 // An abandoned one-shot is retried ahead of the queue
@@ -792,6 +827,45 @@ namespace Service
                     var (plain, kind) = session.OneShots.Peek();
                     if (!TryIssue(session, plain, kind, retryPlain: plain)) return;
                     session.OneShots.Dequeue();
+                    continue;
+                }
+
+                // The session-start paint reset (v1.14.1): before the
+                // session's first paint set, one masked whole-strip
+                // frame carrying the current state's average colour,
+                // so the lamp's segment state starts the session from
+                // the masked path and any page-sequence state a
+                // previous session left behind is superseded by a
+                // frame outside the page protocol (see
+                // GoveePaintPlanner's reset contract — its Plan emits
+                // nothing until this is recorded, so the ordering is
+                // enforced by the planner, not by this step's place in
+                // the pass). A session one-shot in kind: ahead of
+                // colour, exempt from the rate cap, and retried via
+                // its plain frame if the stack abandons it (the retry
+                // step above re-issues it; the commit below is the
+                // house optimistic commit-at-issue, so the books stay
+                // the lamp's truth once the retry lands). Committed
+                // as a uniform paint — the frame tells every segment
+                // the average colour, which is exactly what
+                // CommitUniform records.
+                if (session.PaintPlanner != null && session.PaintPlanner.ResetOwed
+                    && session.Current != null && session.Current.IsZones)
+                {
+                    var targets = session.Current.SegmentTargets;
+                    long sumR = 0, sumG = 0, sumB = 0;
+                    int segments = targets.Length / 3;
+                    for (int i = 0; i < targets.Length; i += 3)
+                    {
+                        sumR += targets[i];
+                        sumG += targets[i + 1];
+                        sumB += targets[i + 2];
+                    }
+                    byte avgR = (byte)(sumR / segments), avgG = (byte)(sumG / segments), avgB = (byte)(sumB / segments);
+                    var reset = GoveeProtocol.StaticColour(avgR, avgG, avgB, GoveeProtocol.AllSegmentsMask(_settings.SegmentCount));
+                    if (!TryIssue(session, reset, "colour", retryPlain: reset)) return;
+                    session.PaintPlanner.CommitUniform(avgR, avgG, avgB);
+                    Interlocked.Increment(ref _framesSent);
                     continue;
                 }
 
@@ -952,8 +1026,13 @@ namespace Service
         // Zones: the live planner's first unit of work, planned from
         // the state's EXACT per-segment colours — a paint page when
         // the session carries the paint planner (v1.14.0), a masked
-        // group when it carries the masked one (the rest are re-planned
-        // after this one is issued — see WriterDrain). Paint pages are
+        // group when it carries the masked one. For a masked group
+        // the rest are re-planned after this one is issued (see
+        // WriterDrain); for a paint page the rest are the latched
+        // SET's remaining pages, returned by the next Plan from the
+        // set's snapshot (v1.14.1 — the state is re-judged only once
+        // the set completes). A Plan that latches a set is counted
+        // here (the status line's sets=). Paint pages are
         // planned from the segment array as GoveeZoneMap produced it:
         // capture points already translated into strip order, so page
         // p covers strip segments 4p..4p+3 exactly as the frame layout
@@ -975,6 +1054,7 @@ namespace Service
                 if (session.PaintPlanner != null)
                 {
                     var pages = session.PaintPlanner.Plan(current.SegmentTargets, nowTicks);
+                    if (session.PaintPlanner.TakeSetStarted()) _writeStats.RecordSet();
                     if (pages.Length == 0) return null;
                     var (page, rgb) = pages[0];
                     return new ColourWrite
