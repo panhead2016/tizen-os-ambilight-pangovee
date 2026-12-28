@@ -90,7 +90,7 @@ namespace Service
 
             // ---- the planner: a first plan paints every segment, one
             // frame per distinct colour.
-            const int tol = GoveeZonePlanner.ColourTolerance;   // 16
+            const int tol = GoveeZonePlanner.ColourTolerance;   // 5
             var distinct = ZoneTargets(s => ((byte)(s * 18), (byte)0, (byte)0));   // neighbours 18 apart: never grouped
             var planner = new GoveeZonePlanner(14, tol, GoveeZonePlanner.FullRefreshMs);
             planner.Reset();
@@ -118,7 +118,7 @@ namespace Service
             // that representative, not the previous member.
             var grouped = ZoneTargets(s =>
                 s == 0 ? ((byte)100, (byte)100, (byte)100) :
-                s == 1 ? ((byte)110, (byte)108, (byte)100) :   // within tol of segment 0
+                s == 1 ? ((byte)104, (byte)103, (byte)100) :   // within tol of segment 0 (diffs 4,3,0)
                 s == 2 ? ((byte)120, (byte)100, (byte)100) :   // 20 from segment 0: its own group
                          ((byte)0, (byte)0, (byte)0));
             var gp = new GoveeZonePlanner(14, tol, GoveeZonePlanner.FullRefreshMs);
@@ -133,9 +133,27 @@ namespace Service
                 "planner: the remaining segments share the black group");
             CommitAll(gp, gplan);
             // Segment 1's lamp colour is now the representative (100,…);
-            // its target (110,…) is within the tolerance of that, so a
+            // its target (104,…) is within the tolerance of that, so a
             // replan sends nothing — the grouping is stable, not a flicker.
             Check(gp.Plan(grouped, 2100).Length == 0, "planner: grouped colours are stable on replan");
+
+            // ---- a gradual sweep streams (the v1.9.0 point): each step
+            // that carries a segment past the tolerance from its
+            // COMMITTED colour resends exactly that segment, so a hue
+            // sweeping a few counts per frame updates near-continuously
+            // instead of lurching in >tolerance steps.
+            var sp = new GoveeZonePlanner(14, tol, GoveeZonePlanner.FullRefreshMs);
+            sp.Reset();
+            var sweep = ZoneTargets(s => ((byte)40, (byte)40, (byte)40));
+            CommitAll(sp, sp.Plan(sweep, 4000));
+            for (int step = 1; step <= 3; step++)
+            {
+                sweep[3 * 7] = (byte)(40 + step * (tol + 1));
+                var splan = sp.Plan(sweep, 4000 + step * 100);
+                Check(splan.Length == 1 && splan[0].Mask == (1UL << 7),
+                    $"planner: sweep step {step} past the tolerance resends the swept segment");
+                CommitAll(sp, splan);
+            }
 
             // ---- a partial commit leaves the rest dirty (the worker drops
             // the connection on a failed write and resets, but the planner
