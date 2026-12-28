@@ -32,15 +32,20 @@ namespace Service
     // GOVEE_NOTES.md has the story.
     //
     // Colour mapping: on the 14-segment layout (the H6098's, confirmed on
-    // hardware 2026-12-28) the output sends per-segment zones — one masked
-    // static-colour frame per group of segments sharing a colour, delta-only
-    // with a periodic full refresh (GoveeZones.cs has the mapping and the
-    // planner). Any other segment count keeps the first-cut mapping: one
-    // frame per EdgeFrame with the average of all edge samples and a mask
-    // covering every configured segment. Since v1.13.0 both paths plan
-    // from the newest frame's EXACT colours, and colour writes are
-    // rate-capped at 10/second (GoveeColourCap, GoveeWriter.cs): the
-    // v1.12.0 easer that chased each target on a 25 ms tick is out of
+    // hardware 2026-12-28) the output sends per-segment zones — since
+    // v1.14.0 as PAINT frames (0x15 sub-op 4: four segments' exact colours
+    // per frame, paged — a repaint is always 4 writes; GoveeZones.cs's
+    // GoveePaintPlanner and GoveeProtocol.PaintPage), delta-only with a
+    // periodic full refresh. v1.8.0–v1.13.0 sent one masked static-colour
+    // frame per group of segments sharing a colour instead; that planner
+    // (GoveeZonePlanner) stays in the tree as the documented fallback if
+    // the lamp rejects paint. Any other segment count keeps the first-cut
+    // mapping: one frame per EdgeFrame with the average of all edge
+    // samples and a mask covering every configured segment. Since v1.13.0
+    // both paths plan from the newest frame's EXACT colours, and colour
+    // writes are rate-capped (GoveeColourCap, GoveeWriter.cs — since
+    // v1.14.0 in repaint bursts: up to 4 colour writes per 100 ms slot):
+    // the v1.12.0 easer that chased each target on a 25 ms tick is out of
     // the send path — its in-between stream flooded this lamp into
     // smeared, dim mud while settled colours displayed perfectly. See
     // GOVEE_NOTES.md.
@@ -225,10 +230,11 @@ namespace Service
         // takes the easer OUT of the send path (see GOVEE_NOTES): the
         // writer plans from the newest desired state's exact colours
         // again, and colour writes pass through a harder gate than this
-        // floor — GoveeColourCap's 100 ms slot (10 colour writes/s) in
-        // GoveeWriter.cs. This 25 ms floor still spaces ALL writes
-        // (heartbeats and one-shots included; they are exempt from the
-        // cap, not from pacing).
+        // floor — GoveeColourCap's repaint bursts (up to 4 colour
+        // writes per 100 ms slot, GoveeWriter.cs; the burst form is
+        // v1.14.0's, the per-write slot was v1.13.0's). This 25 ms
+        // floor still spaces ALL writes (heartbeats and one-shots
+        // included; they are exempt from the cap, not from pacing).
         private const int WritePacingMs = 25;
 
         private readonly GoveeSettings _settings;
@@ -544,7 +550,16 @@ namespace Service
             public readonly BluetoothGattClient Client;
             public readonly BluetoothGattCharacteristic WriteChar;
             public readonly GoveeCrypto.FrameCipher Cipher;   // null: plaintext session
-            public readonly GoveeZonePlanner Planner;          // null: whole-strip output
+            public readonly GoveeZonePlanner Planner;          // null: whole-strip output (or paint zones)
+            // The paint planner (v1.14.0): the zone planner a zones
+            // session actually plans with — paint pages instead of
+            // masked groups. Exactly one of Planner / PaintPlanner is
+            // non-null in a zones session (BeginSession chooses);
+            // both are null in a whole-strip session. The commit /
+            // uncommit call sites consult whichever is live, and the
+            // masked Planner path remains as the documented fallback
+            // (GoveeZones.cs).
+            public readonly GoveePaintPlanner PaintPlanner;    // null: masked zones or whole-strip output
             public readonly GoveeWriteTracker Tracker = new GoveeWriteTracker(MaxWritesInFlight);
             // The abandon cluster guard (v1.11.0), per session like the
             // tracker and planner: a fresh session starts with a clean
@@ -569,11 +584,12 @@ namespace Service
             // planner: a fresh session's gate starts open, so its first
             // colour write is immediate.
             public readonly GoveeColourCap ColourCap = new GoveeColourCap();
-            // A colour group was planned and ready at the last colour
-            // step but has not been sent (the cap's slot was closed, or
+            // A colour write was planned and ready at the last colour
+            // step but has not been sent (the cap's gate was closed, or
             // the pass ended behind an in-flight write): WriterWaitMs
-            // wakes the writer for the slot instead of the reap cadence.
-            // Cleared when a plan finds the lamp already current.
+            // wakes the writer for the slot instead of the reap cadence
+            // when no burst is open. Cleared when a plan finds the lamp
+            // already current.
             public bool ColourOwed;                            // writer-owned
             // Whole-strip paint bookkeeping (v1.11.0 semantics, restored
             // in v1.13.0 when the easer came out of the path): the
@@ -584,12 +600,13 @@ namespace Service
             public long LastStripGeneration = -1;              // writer-owned
 
             public WriterSession(BluetoothGattClient client, BluetoothGattCharacteristic writeChar,
-                GoveeCrypto.FrameCipher cipher, GoveeZonePlanner planner)
+                GoveeCrypto.FrameCipher cipher, GoveeZonePlanner planner, GoveePaintPlanner paintPlanner)
             {
                 Client = client;
                 WriteChar = writeChar;
                 Cipher = cipher;
                 Planner = planner;
+                PaintPlanner = paintPlanner;
             }
         }
 
@@ -599,9 +616,15 @@ namespace Service
         // writer is woken. Called by Connect() on the worker thread.
         private void BeginSession(BluetoothGattClient client, BluetoothGattCharacteristic writeChar)
         {
+            // Zones plan with PAINT since v1.14.0 (the paint planner);
+            // the masked planner argument is null — reverting to
+            // masked groups if the lamp rejects paint is constructing
+            // the GoveeZonePlanner here instead (NextColourWrite keys
+            // off whichever planner the session carries).
             var session = new WriterSession(client, writeChar, Volatile.Read(ref _cipher),
+                null,
                 _zonesEnabled
-                    ? new GoveeZonePlanner(_settings.SegmentCount, GoveeZonePlanner.ColourTolerance, GoveeZonePlanner.FullRefreshMs)
+                    ? new GoveePaintPlanner(_settings.SegmentCount, GoveePaintPlanner.ColourTolerance, GoveePaintPlanner.FullRefreshMs)
                     : null);
             session.OneShots.Enqueue((GoveeProtocol.Power(true), "power"));
             session.OneShots.Enqueue((GoveeProtocol.Brightness(_settings.Brightness), "brightness"));
@@ -665,10 +688,14 @@ namespace Service
         // deadline — sleep until it, so the write issues on its slot
         // rather than up to a cadence late; otherwise the reap cadence
         // bounds how late the abandon reap, a due heartbeat and a due
-        // full refresh can be noticed when nothing else stirs.
+        // full refresh can be noticed when nothing else stirs. Mid-
+        // burst (v1.14.0) the slot is not the deadline — the burst is
+        // already open and its remaining writes are driven by write
+        // completions, which wake the writer themselves — so the reap
+        // cadence is the backstop, as at rest.
         private int WriterWaitMs(WriterSession session)
         {
-            if (session.ColourOwed)
+            if (session.ColourOwed && !session.ColourCap.InBurst)
             {
                 long remain = session.ColourCap.NextSlotTicks - Environment.TickCount64;
                 if (remain < 5) return 5;
@@ -695,16 +722,19 @@ namespace Service
         //
         // Since v1.13.0 the plan input is the newest desired state's
         // EXACT colours again — the v1.12.0 easer is out of the send
-        // path (see GOVEE_NOTES) — and a colour group issues only when
-        // the rate cap's slot is open (one colour write per 100 ms,
-        // GoveeColourCap). A group that finds the slot closed is not
-        // queued: the pass ends, and the next slot re-plans from
-        // whatever state is newest then, so the cap sheds superseded
-        // intermediate states and nothing stale is ever drained. A
-        // repaint's groups therefore spread across consecutive slots
-        // in planner order — a few hundred ms for a full repaint is
-        // the discipline working, at the rate the lamp was measured
-        // to like.
+        // path (see GOVEE_NOTES) — and a colour write issues only when
+        // the rate cap allows (GoveeColourCap). v1.13.0's cap was one
+        // write per 100 ms slot; since v1.14.0 the cap works in
+        // repaint bursts (up to MaxBurst colour writes per slot),
+        // because the zone path's unit of work is now a PAINT page
+        // and a repaint is a fixed 4 of them: a burst carries a whole
+        // repaint, the pages re-planned between writes from whatever
+        // state is newest (a page that finds the burst spent and the
+        // slot closed is not queued — the next slot re-plans, so the
+        // cap sheds superseded intermediate states and nothing stale
+        // is ever drained). A plan that comes back empty ends the
+        // burst early (EndBurst): the repaint is done, and its
+        // leftover room does not leak into the next one.
         //
         // Nothing here waits for a write to complete. When the in-flight
         // budget is exhausted the pass simply ends; the next completion
@@ -765,41 +795,56 @@ namespace Service
                     continue;
                 }
 
-                var group = NextColourGroup(session, now, out bool stripPaint, out long paintGeneration);
-                if (group == null) { session.ColourOwed = false; return; }
+                var step = NextColourWrite(session, now);
+                if (step == null)
+                {
+                    // The lamp is current: the repaint is over, so the
+                    // cap's burst closes with it (v1.14.0) — its room
+                    // does not carry into the next repaint.
+                    session.ColourCap.EndBurst();
+                    session.ColourOwed = false;
+                    return;
+                }
                 session.ColourOwed = true;
-                // The rate cap (v1.13.0): the group issues only on an
-                // open slot. A closed slot ends the pass WITHOUT
-                // consuming anything — the group is re-planned at the
-                // next slot from the newest state, never queued — and
-                // the deferral is counted for the status line.
+                // The rate cap (v1.13.0; repaint bursts since
+                // v1.14.0): the write issues only while the gate is
+                // open — mid-burst, or on an arrived slot. A closed
+                // gate ends the pass WITHOUT consuming anything — the
+                // write is re-planned at the next slot from the newest
+                // state, never queued — and the deferral is counted
+                // for the status line.
                 if (!session.ColourCap.IsOpen(now))
                 {
                     Interlocked.Increment(ref _colourCapped);
                     return;
                 }
-                var (mask, r, g, b) = group.Value;
-                if (!TryIssue(session, GoveeProtocol.StaticColour(r, g, b, mask), "colour", mask, paintGeneration)) return;
+                var write = step.Value;
+                if (!TryIssue(session, write.Plain, "colour", write.Mask, write.Generation)) return;
                 session.ColourCap.Consume(Environment.TickCount64);
                 // Committed at issue, not at completion: the planner's
                 // record is "what the lamp was last told". If the write
                 // is later ABANDONED, the reap rolls this commit back
-                // (Uncommit / unmarked generation) and the group is
+                // (Uncommit / unmarked generation) and the write is
                 // resent — the optimistic commit never persists into a
                 // state the lamp isn't in. If the write FAULTS instead,
                 // the session is torn down and the planner discarded
                 // with it. The 5 s full refresh bounds the one remaining
                 // gap, a frame the stack accepts but the lamp drops.
-                if (stripPaint)
+                if (write.StripPaint)
                 {
-                    session.LastStripGeneration = paintGeneration;
+                    session.LastStripGeneration = write.Generation;
                     // The paint handed the lamp this colour on EVERY
                     // segment (its mask is all-segments), so a zone
                     // planner in the same session records the same —
                     // its books stay the lamp's truth.
-                    session.Planner?.Commit(mask, r, g, b);
+                    session.Planner?.Commit(write.Mask, write.R, write.G, write.B);
+                    session.PaintPlanner?.CommitUniform(write.R, write.G, write.B);
                 }
-                else if (session.Planner != null) session.Planner.Commit(mask, r, g, b);
+                else if (write.Page >= 0)
+                {
+                    session.PaintPlanner.Commit(write.Page, write.PageRgb);
+                }
+                else if (session.Planner != null) session.Planner.Commit(write.Mask, write.R, write.G, write.B);
                 Interlocked.Increment(ref _framesSent);
             }
         }
@@ -843,7 +888,7 @@ namespace Service
             else if (abandoned.Kind == "colour")
             {
                 // The descriptor's generation discriminates (see
-                // NextColourGroup): a zone group carries -1, a strip
+                // NextColourWrite): a zone write carries -1, a strip
                 // paint carries the generation of the state it painted.
                 if (abandoned.Generation < 0)
                 {
@@ -853,7 +898,12 @@ namespace Service
                     // colour the abandoned write carried: by the time a
                     // wedge is reaped the picture has moved on, and the
                     // resend takes the strip to where it should be now.
-                    if (session.Planner != null) session.Planner.Uncommit(abandoned.Mask);
+                    // For a paint write (v1.14.0) the mask is the page's
+                    // segment mask, so the whole page resends; for a
+                    // masked group it is the group's. Whichever planner
+                    // the session carries keeps the books.
+                    session.Planner?.Uncommit(abandoned.Mask);
+                    session.PaintPlanner?.Uncommit(abandoned.Mask);
                 }
                 else if (session.LastStripGeneration == abandoned.Generation)
                 {
@@ -863,7 +913,8 @@ namespace Service
                     // is all-segments — so its segments go back to
                     // unknown with it.)
                     session.LastStripGeneration = -1;
-                    if (session.Planner != null) session.Planner.Uncommit(abandoned.Mask);
+                    session.Planner?.Uncommit(abandoned.Mask);
+                    session.PaintPlanner?.Uncommit(abandoned.Mask);
                 }
             }
             if (!jam) return false;
@@ -871,40 +922,97 @@ namespace Service
             return true;
         }
 
-        // The next colour group to write for the session's current
-        // desired state, or null when the lamp is already showing it.
-        // Zones: the planner's first group, planned from the state's
-        // EXACT per-segment colours (the rest are re-planned after this
-        // one is issued — see WriterDrain). Whole-strip: the state's
-        // colour, painted on every fresh publish — a generation the
-        // writer has not painted yet gets painted, exactly; a state
-        // already painted does not repaint until a newer one lands.
-        // That is the fallback's historic resend-per-publish rule
-        // (v1.11.0), restored in v1.13.0 when the easer came out of the
-        // path; the rate cap, not a tolerance gate, is what now keeps
-        // the strip path's send rate at the lamp's measured pace.
-        //
-        // paintGeneration is the rollback descriptor's generation for
-        // the write this group becomes (see GoveeAbandonedWrite): -1
-        // for a zone group (its mask is the descriptor), the painted
-        // state's generation for a strip paint.
-        private (ulong Mask, byte R, byte G, byte B)? NextColourGroup(WriterSession session, long nowTicks, out bool stripPaint, out long paintGeneration)
+        // One colour write the writer is about to issue, fully formed:
+        // the frame bytes, the rollback descriptor the tracker records
+        // for it (Mask / Generation — see GoveeAbandonedWrite), and the
+        // bookkeeping the commit at issue time needs. Three shapes:
+        //   * a PAINT page (zones, v1.14.0): Page >= 0 and PageRgb is
+        //     the page's segment bytes; Mask is the page's segment
+        //     mask; the commit goes to the paint planner per page.
+        //   * a masked GROUP (zones, the pre-v1.14.0 fallback): Page
+        //     is -1, Generation is -1, and R/G/B + Mask describe the
+        //     group the masked planner formed.
+        //   * a whole-strip PAINT (the fallback path — the name is
+        //     older than the paint frame and means "paint the strip
+        //     one colour"): StripPaint is set and Generation is the
+        //     painted state's generation.
+        private struct ColourWrite
         {
-            stripPaint = false;
-            paintGeneration = -1;
+            public byte[] Plain;
+            public ulong Mask;
+            public long Generation;
+            public bool StripPaint;
+            public int Page;
+            public byte[] PageRgb;
+            public byte R, G, B;
+        }
+
+        // The next colour write for the session's current desired
+        // state, or null when the lamp is already showing it.
+        // Zones: the live planner's first unit of work, planned from
+        // the state's EXACT per-segment colours — a paint page when
+        // the session carries the paint planner (v1.14.0), a masked
+        // group when it carries the masked one (the rest are re-planned
+        // after this one is issued — see WriterDrain). Paint pages are
+        // planned from the segment array as GoveeZoneMap produced it:
+        // capture points already translated into strip order, so page
+        // p covers strip segments 4p..4p+3 exactly as the frame layout
+        // expects (the split test verifies the partition on hardware).
+        // Whole-strip: the state's colour, painted on every fresh
+        // publish — a generation the writer has not painted yet gets
+        // painted, exactly; a state already painted does not repaint
+        // until a newer one lands. That is the fallback's historic
+        // resend-per-publish rule (v1.11.0), restored in v1.13.0 when
+        // the easer came out of the path; the rate cap, not a tolerance
+        // gate, is what now keeps the strip path's send rate at the
+        // lamp's measured pace.
+        private ColourWrite? NextColourWrite(WriterSession session, long nowTicks)
+        {
             var current = session.Current;
             if (current == null) return null;
             if (current.IsZones)
             {
+                if (session.PaintPlanner != null)
+                {
+                    var pages = session.PaintPlanner.Plan(current.SegmentTargets, nowTicks);
+                    if (pages.Length == 0) return null;
+                    var (page, rgb) = pages[0];
+                    return new ColourWrite
+                    {
+                        Plain = GoveeProtocol.PaintPage(page, rgb),
+                        Mask = session.PaintPlanner.PageMask(page),
+                        Generation = -1,
+                        StripPaint = false,
+                        Page = page,
+                        PageRgb = rgb,
+                    };
+                }
                 var planner = session.Planner;
                 if (planner == null) return null;
                 var groups = planner.Plan(current.SegmentTargets, nowTicks);
-                return groups.Length > 0 ? groups[0] : ((ulong Mask, byte R, byte G, byte B)?)null;
+                if (groups.Length == 0) return null;
+                var group = groups[0];
+                return new ColourWrite
+                {
+                    Plain = GoveeProtocol.StaticColour(group.R, group.G, group.B, group.Mask),
+                    Mask = group.Mask,
+                    Generation = -1,
+                    StripPaint = false,
+                    Page = -1,
+                    R = group.R, G = group.G, B = group.B,
+                };
             }
             if (current.Generation == session.LastStripGeneration) return null;
-            stripPaint = true;
-            paintGeneration = current.Generation;
-            return (GoveeProtocol.AllSegmentsMask(_settings.SegmentCount), current.R, current.G, current.B);
+            ulong allMask = GoveeProtocol.AllSegmentsMask(_settings.SegmentCount);
+            return new ColourWrite
+            {
+                Plain = GoveeProtocol.StaticColour(current.R, current.G, current.B, allMask),
+                Mask = allMask,
+                Generation = current.Generation,
+                StripPaint = true,
+                Page = -1,
+                R = current.R, G = current.G, B = current.B,
+            };
         }
 
         // Hands one frame to the stack WITHOUT waiting for it: reserves
@@ -919,10 +1027,11 @@ namespace Service
         // commitMask / commitGeneration / retryPlain are the write's
         // rollback descriptor (see GoveeAbandonedWrite): what the reap
         // needs to undo this write's optimistic commit if the stack
-        // never completes it. Colour writes pass their group's mask and
-        // the paint generation NextColourGroup assigned (-1 for a zone
-        // group, the paint sequence for a strip paint); one-shots pass
-        // their own plain frame as the retry; heartbeats pass nothing
+        // never completes it. Colour writes pass their unit's segment
+        // mask and the generation NextColourWrite assigned (-1 for a
+        // zone write — a paint page or a masked group — the painted
+        // state's generation for a strip paint); one-shots pass their
+        // own plain frame as the retry; heartbeats pass nothing
         // (the next beat is the retry).
         //
         // The characteristic's Value is set immediately before the
