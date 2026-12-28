@@ -1359,6 +1359,12 @@ export interface GoveeOutputEnabled {
    * @minimum 0
    */
   writeErrors: number
+  /**
+   * Notifications received on the read characteristic since the output started.
+   *
+   * @minimum 0
+   */
+  notifications: number
   /** Message of the last failure. */
   lastError: string | null
 }
