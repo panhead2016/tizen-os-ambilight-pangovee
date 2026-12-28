@@ -7,7 +7,7 @@
 //     .sendMessage(buildStatusRequest(), local)
 import { constants } from './generated/constants.ts'
 import { CaptureDelaySourceValues, CaptureFailureValues, CaptureStateValues, OutputsSourceValues, ServiceCommandValues } from './generated/types.ts'
-import type { ServiceCaptureSettings, ServiceCommand, ServiceCommandResult, ServiceOutputs, ServiceStatus } from './generated/types.ts'
+import type { ServiceCaptureSettings, ServiceCommand, ServiceCommandResult, ServiceGoveeMode, ServiceOutputs, ServiceStatus } from './generated/types.ts'
 
 /** One entry of a MessagePort message, as tizen.messageport sends and delivers it. */
 export interface MessagePortDataItem {
@@ -67,38 +67,65 @@ export function buildCommandRequest(command: ServiceCommand, options: CommandReq
 }
 
 /**
- * {request: "command", command: "set-outputs", outputs: "<JSON>", id?} — turns the outputs on or
- * off and sets the HyperHDR target, live, and saves it on the TV. Only the keys of
- * ServiceOutputs are sent (extra properties of the object are left out). The service checks
- * the values (e.g. a host while HyperHDR is enabled) and answers ok: false if one is invalid;
- * this throws TypeError only for what isn't ServiceOutputs at all.
+ * {request: "command", command: "set-outputs", outputs: "<JSON>", id?} — sets the Govee panel,
+ * live where the output allows it, and saves it on the TV. Only the keys of ServiceOutputs are
+ * sent (extra properties of the object are left out); a missing `govee` section sends an empty
+ * object, which the service takes as "change nothing". The service checks the values and
+ * answers ok: false if one is invalid; this throws TypeError only for what isn't
+ * ServiceOutputs at all.
  */
 export function buildSetOutputsRequest(outputs: ServiceOutputs, options: CommandRequestOptions = {}): MessagePortDataItem[] {
-  const { esp32, hyperhdr } = outputs ?? ({} as Partial<ServiceOutputs>)
-  if (typeof esp32?.enabled !== 'boolean') throw new TypeError('outputs.esp32.enabled must be a boolean')
-  if (typeof hyperhdr?.enabled !== 'boolean') throw new TypeError('outputs.hyperhdr.enabled must be a boolean')
-  if (typeof hyperhdr.host !== 'string') throw new TypeError('outputs.hyperhdr.host must be a string')
-  if (typeof hyperhdr.port !== 'number') throw new TypeError('outputs.hyperhdr.port must be a number')
-  if (hyperhdr.priority !== undefined && typeof hyperhdr.priority !== 'number') {
-    throw new TypeError('outputs.hyperhdr.priority must be a number')
-  }
-  if (hyperhdr.fullFrame !== undefined && typeof hyperhdr.fullFrame !== 'boolean') {
-    throw new TypeError('outputs.hyperhdr.fullFrame must be a boolean')
-  }
-  const payload: ServiceOutputs = {
-    esp32: { enabled: esp32.enabled },
-    hyperhdr: {
-      enabled: hyperhdr.enabled,
-      host: hyperhdr.host,
-      port: hyperhdr.port,
-      ...(hyperhdr.priority !== undefined ? { priority: hyperhdr.priority } : {}),
-      ...(hyperhdr.fullFrame !== undefined ? { fullFrame: hyperhdr.fullFrame } : {}),
-    },
+  if (outputs == null) throw new TypeError('outputs must be an object')
+  const govee = outputs?.govee
+  const payload: ServiceOutputs = {}
+  if (govee !== undefined) {
+    if (typeof govee?.enabled !== 'boolean') throw new TypeError('outputs.govee.enabled must be a boolean')
+    if (typeof govee.brightness !== 'number') throw new TypeError('outputs.govee.brightness must be a number')
+    if (typeof govee.satBoost !== 'number') throw new TypeError('outputs.govee.satBoost must be a number')
+    if (typeof govee.subtitleFilter !== 'boolean') throw new TypeError('outputs.govee.subtitleFilter must be a boolean')
+    if (typeof govee.zoneStart !== 'number') throw new TypeError('outputs.govee.zoneStart must be a number')
+    if (typeof govee.zoneFlip !== 'boolean') throw new TypeError('outputs.govee.zoneFlip must be a boolean')
+    payload.govee = {
+      enabled: govee.enabled,
+      brightness: govee.brightness,
+      satBoost: govee.satBoost,
+      subtitleFilter: govee.subtitleFilter,
+      zoneStart: govee.zoneStart,
+      zoneFlip: govee.zoneFlip,
+    }
   }
   return [
     { key: mp.requestKey, value: 'command' },
     { key: mp.commandKey, value: 'set-outputs' },
     { key: mp.outputsKey, value: JSON.stringify(payload) },
+    ...idItem(options.id),
+  ]
+}
+
+/** Modes of a `set-govee` request (govee.schema.json). */
+export const GOVEE_MODES = ['ambilight', 'manual', 'calibration'] as const
+
+/**
+ * {request: "command", command: "set-govee", govee: "<JSON>", id?} — switches the Govee
+ * output's runtime mode. Runtime-only: nothing is saved. `color` is required exactly when
+ * the mode is `manual`; this throws TypeError for anything else malformed.
+ */
+export function buildSetGoveeRequest(mode: ServiceGoveeMode, options: CommandRequestOptions = {}): MessagePortDataItem[] {
+  if (!(GOVEE_MODES as readonly string[]).includes(mode?.mode)) {
+    throw new TypeError(`govee.mode must be one of ${GOVEE_MODES.join(', ')}`)
+  }
+  if (mode.mode === 'manual') {
+    if (typeof mode.color !== 'string' || !/^#[0-9A-Fa-f]{6}$/.test(mode.color)) {
+      throw new TypeError('govee.color must be a "#RRGGBB" string in manual mode')
+    }
+  } else if (mode.color !== undefined) {
+    throw new TypeError('govee.color is only allowed in manual mode')
+  }
+  const payload: ServiceGoveeMode = mode.mode === 'manual' ? { mode: mode.mode, color: mode.color } : { mode: mode.mode }
+  return [
+    { key: mp.requestKey, value: 'command' },
+    { key: mp.commandKey, value: 'set-govee' },
+    { key: mp.goveeKey, value: JSON.stringify(payload) },
     ...idItem(options.id),
   ]
 }
@@ -182,25 +209,24 @@ function checkServiceStatus(s: Json): ServiceStatus {
     expect(cs.model === null || typeof cs.model === 'string', 'status.captureSettings.model')
   }
 
-  const e = object(s.esp32, 'status.esp32')
-  expect(typeof e.enabled === 'boolean', 'status.esp32.enabled')
-  if (e.enabled) {
-    expect(Array.isArray(e.hosts) && e.hosts.every((h) => typeof h === 'string'), 'status.esp32.hosts')
-    expect(typeof e.framesSent === 'number' && typeof e.sendErrors === 'number', 'status.esp32 counters')
-  }
-
-  const h = object(s.hyperhdr, 'status.hyperhdr')
-  expect(typeof h.enabled === 'boolean', 'status.hyperhdr.enabled')
-  if (h.enabled) {
-    expect(typeof h.endpoint === 'string' && typeof h.connected === 'boolean', 'status.hyperhdr')
+  const g = object(s.govee, 'status.govee')
+  expect(typeof g.enabled === 'boolean', 'status.govee.enabled')
+  if (g.enabled) {
+    expect(typeof g.target === 'string' && typeof g.connected === 'boolean', 'status.govee')
+    expect(typeof g.framesSent === 'number' && typeof g.notifications === 'number', 'status.govee counters')
+    // Missing from services older than 1.15.0.
+    if (g.mode !== undefined) expect(oneOf(g.mode, GOVEE_MODES), 'status.govee.mode')
+    if (g.manualColor !== undefined) expect(g.manualColor === null || typeof g.manualColor === 'string', 'status.govee.manualColor')
   }
 
   const o = object(s.outputs, 'status.outputs')
   expect(oneOf(o.source, OutputsSourceValues), 'status.outputs.source')
-  expect(typeof object(o.esp32, 'status.outputs.esp32').enabled === 'boolean', 'status.outputs.esp32.enabled')
-  const oh = object(o.hyperhdr, 'status.outputs.hyperhdr')
-  expect(typeof oh.enabled === 'boolean' && typeof oh.host === 'string', 'status.outputs.hyperhdr')
-  expect(typeof oh.port === 'number' && typeof oh.priority === 'number', 'status.outputs.hyperhdr port / priority')
+  // Missing from services older than 1.15.0.
+  if (o.govee !== undefined) {
+    const og = object(o.govee, 'status.outputs.govee')
+    expect(typeof og.enabled === 'boolean' && typeof og.subtitleFilter === 'boolean' && typeof og.zoneFlip === 'boolean', 'status.outputs.govee switches')
+    expect(typeof og.brightness === 'number' && typeof og.satBoost === 'number' && typeof og.zoneStart === 'number', 'status.outputs.govee values')
+  }
   return s as unknown as ServiceStatus
 }
 
