@@ -705,11 +705,11 @@ export interface ServiceCommandReply {
  * Command the UI sends to the service's local message port `ambilight.status`, with `ambilight.ui`
  * as the reply port. A bundle of string key/values. The service replies with ServiceCommandReply.
  */
-export type ServiceCommandRequest = ServiceSimpleCommandRequest | ServiceSetOutputsRequest | ServiceSetCaptureRequest
+export type ServiceCommandRequest = ServiceSimpleCommandRequest | ServiceSetOutputsRequest | ServiceSetCaptureRequest | ServiceSetGoveeRequest
 
 /**
  * Commands without arguments. `pause`: stop capture (state `paused`) until `resume`. `resume`:
- * restart capture after `pause`. `rediscover`: probe for controllers now.
+ * restart capture after `pause`. `rediscover`: probe for log hosts now.
  */
 export type ServiceCommand = 'pause' | 'resume' | 'rediscover'
 
@@ -721,7 +721,7 @@ export interface ServiceSimpleCommandRequest {
   request: 'command'
   /**
    * Commands without arguments. `pause`: stop capture (state `paused`) until `resume`. `resume`:
-   * restart capture after `pause`. `rediscover`: probe for controllers now.
+   * restart capture after `pause`. `rediscover`: probe for log hosts now.
    */
   command: ServiceCommand
   /**
@@ -735,8 +735,8 @@ export interface ServiceSimpleCommandRequest {
 }
 
 /**
- * `set-outputs`: turn the ESP32 and HyperHDR outputs on or off and set the HyperHDR target, live,
- * and save that for the next start.
+ * `set-outputs`: set the Govee panel settings, live where the output allows it, and save them for
+ * the next start.
  */
 export interface ServiceSetOutputsRequest {
   request: 'command'
@@ -769,6 +769,25 @@ export interface ServiceSetCaptureRequest {
   id?: string
 }
 
+/**
+ * `set-govee`: switch the Govee output's runtime mode (ambilight / manual colour / calibration
+ * pattern). Runtime-only: never saved.
+ */
+export interface ServiceSetGoveeRequest {
+  request: 'command'
+  command: 'set-govee'
+  /** ServiceGoveeMode as a JSON string. */
+  govee: string
+  /**
+   * Optional request id, chosen by the UI; the service echoes it as `id` in the reply, so a late
+   * reply can't be taken for the answer to another command. Without it the reply has no `id`
+   * (older UIs). A longer id is answered with ok: false and no `id`, without running the command.
+   *
+   * @maxLength 64
+   */
+  id?: string
+}
+
 // ------------------------------------------------------------------------------------------------
 // service/command-result.schema.json
 
@@ -784,71 +803,97 @@ export interface ServiceCommandResult {
 }
 
 // ------------------------------------------------------------------------------------------------
+// service/govee.schema.json
+
+/**
+ * The Govee output's runtime mode: the JSON carried as a string in the `govee` value of the
+ * `set-govee` command (see command-request.schema.json). Modes are runtime-only — never saved; an
+ * output restart returns to `ambilight`. `color` is required exactly when the mode is `manual`
+ * (not expressible in the schema; the service checks both).
+ */
+export interface ServiceGoveeMode {
+  /**
+   * `ambilight`: the strip follows the captured picture. `manual`: the strip holds one solid
+   * colour (a lamp). `calibration`: one side of the strip at a time lights in a distinct colour,
+   * looping, so the zone mapping can be checked from the couch.
+   */
+  mode: 'ambilight' | 'manual' | 'calibration'
+  /**
+   * The manual mode's solid colour, `#RRGGBB`.
+   *
+   * @pattern ^#[0-9A-Fa-f]{6}$
+   */
+  color?: string
+}
+
+// ------------------------------------------------------------------------------------------------
 // service/outputs.schema.json
 
 /**
- * Which outputs the service streams to: the JSON carried as a string in the `outputs` value of the
+ * The Govee panel settings: the JSON carried as a string in the `outputs` value of the
  * `set-outputs` command (see command-request.schema.json). The service rejects the whole command
  * (ok: false) if anything is invalid; otherwise it applies the settings right away and saves them,
- * so they replace res/ambilight.json from the next start on. The HyperHDR image size isn't part of
- * it and stays as it was.
+ * so they replace res/ambilight.json's panel values from the next start on. The section is
+ * optional: a command without it changes nothing (older launchers). The lamp's identity settings
+ * (advertised-name prefix, BLE address, segment count, session encryption) are not part of it and
+ * always come from res/ambilight.json.
  */
 export interface ServiceOutputs {
   /**
-   * UDP output to the ESP32 controllers found by discovery. Discovery itself keeps running when
-   * this is off (it also finds tools/server.py for the event log).
+   * The Govee panel: the six user-facing settings of the BLE output to a Govee TV backlight. All
+   * six are required when the section is present. Brightness, satBoost and subtitleFilter apply
+   * live; enabled, zoneStart and zoneFlip reconnect the lamp.
    */
-  esp32: Esp32OutputSettings
-  /** TCP output to a HyperHDR server's FlatBuffers input. */
-  hyperhdr: HyperHdrOutputSettings
+  govee?: GoveeOutputSettings
 }
 
 /**
- * UDP output to the ESP32 controllers found by discovery. Discovery itself keeps running when this
- * is off (it also finds tools/server.py for the event log).
+ * The Govee panel: the six user-facing settings of the BLE output to a Govee TV backlight. All six
+ * are required when the section is present. Brightness, satBoost and subtitleFilter apply live;
+ * enabled, zoneStart and zoneFlip reconnect the lamp.
  */
-export interface Esp32OutputSettings {
-  /** Stream to the discovered controllers. */
-  enabled: boolean
-}
-
-/** TCP output to a HyperHDR server's FlatBuffers input. */
-export interface HyperHdrOutputSettings {
-  /** Stream to HyperHDR. */
+export interface GoveeOutputSettings {
+  /** Drive the Govee backlight. Off stops the output and its BLE session; on resumes it. */
   enabled: boolean
   /**
-   * IP address or host name of the HyperHDR machine; surrounding spaces are ignored, and the
-   * characters on-screen keyboards type in place of the dot (`,`, the Arabic comma `،`, the
-   * full-width and ideographic stops) are read as `.`. Then only ASCII letters, digits, `.`, `-`,
-   * `_` and `:` may remain. Must not be empty while `enabled` is true (not expressible in the
-   * schema; the service checks both).
+   * Master brightness (percent), sent per connection and live on change; the colour frames
+   * themselves are not scaled.
+   *
+   * @minimum 0
+   * @maximum 100
+   * @default 100
    */
-  host: string
+  brightness: number
   /**
-   * HyperHDR's Flatbuffers server port.
+   * Saturation finish factor (GoveeColour): 1.0 is a true off, 1.4 the default, up to 3.0. Applies
+   * live.
    *
    * @minimum 1
-   * @maximum 65535
-   * @default 19400
+   * @maximum 3
+   * @default 1.4
    */
-  port: number
+  satBoost: number
   /**
-   * HyperHDR shows the source with the lowest number; its own grabbers use 240/245.
+   * Hold the bottom capture samples through subtitle flashes in dark scenes. Applies live.
    *
-   * @minimum 50
-   * @maximum 250
-   * @default 150
+   * @default true
    */
-  priority?: number
+  subtitleFilter: boolean
   /**
-   * Send HyperHDR the video's whole frame, downsampled to 160×90, instead of the image made from
-   * the 14 edge samples, whenever the TV's video capture has a picture (experimental, since
-   * 1.6.0). The video capture then runs all the time HyperHDR is connected (more CPU); menus, this
-   * app and protected video fall back to the edges. ESP32 controllers always get the edges.
+   * Capture-walk position (clockwise from the top-left corner) of segment 0; 11 is the bottom-left
+   * corner. Reconnects the lamp.
+   *
+   * @minimum 0
+   * @maximum 13
+   * @default 11
+   */
+  zoneStart: number
+  /**
+   * Mirror the segment walk, for a strip installed the other way round. Reconnects the lamp.
    *
    * @default false
    */
-  fullFrame?: boolean
+  zoneFlip: boolean
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -900,15 +945,12 @@ export interface ServiceStatus {
    * Missing from services older than 1.4.0.
    */
   captureSettings?: CaptureSettingsStatus
-  /** UDP output to the discovered controllers. */
-  esp32: Esp32OutputStatus
-  /** TCP output to HyperHDR. */
-  hyperhdr: HyperHdrOutputStatus
-  /** Missing from services without the Govee BLE output. */
-  govee?: GoveeOutputStatus
+  /** The Govee BLE output's state. */
+  govee: GoveeOutputStatus
   /**
    * The output settings in effect (what `set-outputs` sets), for showing and editing them. An
-   * invalid HyperHDR section in res/ambilight.json shows here as `enabled: false`.
+   * invalid govee section in res/ambilight.json shows here as `enabled: false`. Missing `govee`
+   * from services older than 1.15.0.
    */
   outputs: OutputsStatus
   /**
@@ -929,7 +971,8 @@ export const OutputsSourceValues = ['package', 'saved'] as const
 
 /**
  * The output settings in effect (what `set-outputs` sets), for showing and editing them. An
- * invalid HyperHDR section in res/ambilight.json shows here as `enabled: false`.
+ * invalid govee section in res/ambilight.json shows here as `enabled: false`. Missing `govee` from
+ * services older than 1.15.0.
  */
 export interface OutputsStatus {
   /**
@@ -938,49 +981,8 @@ export interface OutputsStatus {
    * cleared.
    */
   source: OutputsSource
-  /**
-   * UDP output to the ESP32 controllers found by discovery. Discovery itself keeps running when
-   * this is off (it also finds tools/server.py for the event log).
-   */
-  esp32: Esp32OutputSettings
-  /** HyperHdrOutputSettings with every value filled in. */
-  hyperhdr: HyperHdrOutputSettingsInEffect
-}
-
-/** HyperHdrOutputSettings with every value filled in. */
-export interface HyperHdrOutputSettingsInEffect {
-  /** HyperHDR output is on. */
-  enabled: boolean
-  /**
-   * IP address or host name of the HyperHDR machine; surrounding spaces are ignored, and the
-   * characters on-screen keyboards type in place of the dot (`,`, the Arabic comma `،`, the
-   * full-width and ideographic stops) are read as `.`. Then only ASCII letters, digits, `.`, `-`,
-   * `_` and `:` may remain. Must not be empty while `enabled` is true (not expressible in the
-   * schema; the service checks both).
-   */
-  host: string
-  /**
-   * HyperHDR's Flatbuffers server port.
-   *
-   * @minimum 1
-   * @maximum 65535
-   * @default 19400
-   */
-  port: number
-  /**
-   * HyperHDR shows the source with the lowest number; its own grabbers use 240/245.
-   *
-   * @minimum 50
-   * @maximum 250
-   * @default 150
-   */
-  priority: number
-  /**
-   * Missing from services older than 1.6.0.
-   *
-   * @default false
-   */
-  fullFrame?: boolean
+  /** The panel settings in effect, with every value filled in. */
+  govee?: GoveeOutputSettings
 }
 
 /**
@@ -1246,93 +1248,6 @@ export interface OutputDisabled {
   enabled: false
 }
 
-export interface Esp32OutputEnabled {
-  enabled: true
-  /** Discovered hosts frames are sent to (ESP32s and tools/server.py). */
-  hosts: string[]
-  /**
-   * Frames handed to the network. UDP has no replies: sent, not necessarily received.
-   *
-   * @minimum 0
-   */
-  framesSent: number
-  /**
-   * Failed sends.
-   *
-   * @minimum 0
-   */
-  sendErrors: number
-  /** Message of the last failed send. */
-  lastError: string | null
-}
-
-/** UDP output to the discovered controllers. */
-export type Esp32OutputStatus = OutputDisabled | Esp32OutputEnabled
-
-export interface HyperHdrOutputEnabled {
-  enabled: true
-  /** `host:port` of the HyperHDR FlatBuffers server. */
-  endpoint: string
-  /** The TCP connection is open. */
-  connected: boolean
-  /**
-   * Replies received from HyperHDR on this connection.
-   *
-   * @minimum 0
-   */
-  replies: number
-  /** Message of the last connection error. */
-  lastError: string | null
-  /**
-   * The full frame is on (`hyperhdr.fullFrame`). Missing from services older than 1.6.0, like the
-   * fields below.
-   */
-  fullFrame?: boolean
-  /**
-   * What HyperHDR gets now. `edges`: the image made from the 14 edge samples. `picture`: the
-   * video's downsampled full frame.
-   */
-  image?: HyperHdrImageKind
-  /**
-   * Why HyperHDR gets the edges with the full frame on. `disconnected`: HyperHDR isn't connected
-   * (the video capture isn't asked for pictures then). `noPicture`: the video capture has no
-   * picture (a menu, this app, protected video, or no video capture on this TV). `dark`: its
-   * picture stays black while the hardware capture sees one (protected video on some firmware).
-   * `starting`: pictures just came back; the switch waits 0.5 s.
-   */
-  edgesWhy?: HyperHdrEdgesWhy
-  /**
-   * Full-frame pictures sent since the service started (with the full frame on).
-   *
-   * @minimum 0
-   */
-  pictures?: number
-}
-
-/**
- * What HyperHDR gets now. `edges`: the image made from the 14 edge samples. `picture`: the video's
- * downsampled full frame.
- */
-export type HyperHdrImageKind = 'edges' | 'picture'
-
-/** Every HyperHdrImageKind, in schema order. */
-export const HyperHdrImageKindValues = ['edges', 'picture'] as const
-
-/**
- * Why HyperHDR gets the edges with the full frame on. `disconnected`: HyperHDR isn't connected
- * (the video capture isn't asked for pictures then). `noPicture`: the video capture has no picture
- * (a menu, this app, protected video, or no video capture on this TV). `dark`: its picture stays
- * black while the hardware capture sees one (protected video on some firmware). `starting`:
- * pictures just came back; the switch waits 0.5 s.
- */
-export type HyperHdrEdgesWhy = 'disconnected' | 'noPicture' | 'dark' | 'starting'
-
-/** Every HyperHdrEdgesWhy, in schema order. */
-export const HyperHdrEdgesWhyValues = ['disconnected', 'noPicture', 'dark', 'starting'] as const
-
-/** TCP output to HyperHDR. */
-export type HyperHdrOutputStatus = OutputDisabled | HyperHdrOutputEnabled
-
 export interface GoveeOutputEnabled {
   enabled: true
   /** What the output looks for: the configured BLE address, or the advertised-name prefix. */
@@ -1389,6 +1304,15 @@ export interface GoveeOutputEnabled {
   notifications: number
   /** Message of the last failure. */
   lastError: string | null
+  /** The output's runtime mode (set-govee). Missing from services older than 1.15.0. */
+  mode?: 'ambilight' | 'manual' | 'calibration'
+  /**
+   * The manual mode's colour (`#RRGGBB`, upper-case); null unless the mode is manual. Missing from
+   * services older than 1.15.0.
+   *
+   * @pattern ^#[0-9A-F]{6}$
+   */
+  manualColor?: string | null
 }
 
 /** Bluetooth LE output to a Govee TV backlight. */
