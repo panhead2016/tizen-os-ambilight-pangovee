@@ -80,7 +80,7 @@ namespace Service
                 case SetOutputs:
                 {
                     if (outputs == null) return "set-outputs needs \"outputs\": the output settings as a JSON string";
-                    string invalid = OutputConfig.ParseCommand(outputs, target.Outputs?.HyperHdr, out var config);
+                    string invalid = OutputConfig.ParseCommand(outputs, target.Outputs?.HyperHdr, target.Outputs?.Govee, out var config);
                     if (invalid != null) return $"invalid outputs: {invalid}";
                     target.SetOutputs(config);
                     return null;
