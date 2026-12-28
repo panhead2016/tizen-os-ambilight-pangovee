@@ -62,8 +62,9 @@ namespace Service
         // A CONNECT-TIME write that has not completed by WriteTimeoutMs is
         // a failed write (the exception routes through Drop/reconnect, the
         // abandoned task belongs to a client being torn down anyway); a
-        // STEADY-STATE write past the bound is abandoned in place since
-        // v1.11.0 (see the WriteTimeoutMs comment below); and an
+        // STEADY-STATE write past AbandonBoundMs is abandoned in place
+        // (since v1.11.0; the two bounds were one until v1.12.1 split
+        // them — see the comments on both constants below); and an
         // independent watchdog thread, checked every second, tears a
         // session with no lamp traffic down loudly. While connected, a
         // GoveeStatus line is logged every 30 s so a stall is visible in
@@ -88,11 +89,13 @@ namespace Service
         // threshold, so with the 1.5 s bound it would also catch any
         // 1–1.5 s completion if one ever existed.
         //
-        // Since v1.10.0 the bound does double duty: it is still the
+        // From v1.10.0 to v1.12.0 the bound did double duty: it was the
         // blocking-wait deadline for the connect-time synchronous writes
         // (subscribe, handshake — a session that cannot be ESTABLISHED is
-        // still fatal there), and it is the writer's ABANDON bound for
-        // steady-state writes.
+        // still fatal there) and the writer's ABANDON bound for
+        // steady-state writes. v1.12.1 splits the two (AbandonBoundMs
+        // below): WriteTimeoutMs keeps the connect-time semantics here,
+        // unchanged.
         //
         // v1.11.0 — the abandon. Through v1.10.1 a steady-state write
         // outstanding past this bound was declared wedged and the
@@ -122,6 +125,41 @@ namespace Service
         // abandon cluster guard (GoveeAbandonGuard) for the queue-jam
         // signature the watchdog would catch more slowly.
         private const int WriteTimeoutMs = 1500;
+        // The steady-state ABANDON bound (v1.12.1): a writer write
+        // outstanding past this is reaped — freed, rolled back, logged
+        // (GoveeWriteAbandoned), resent next pass. It was WriteTimeoutMs
+        // (1500 ms) through v1.12.0, a figure inherited from the drop
+        // era, when the same constant also timed the wait before a
+        // reconnect and caution was warranted. Under the abandon design
+        // the bound IS the stale window: a wedged write's segment group
+        // holds its last colour until the reap fires. The v1.12.0 TV
+        // test measured what that costs — interpolation's constant
+        // write stream drew 26 abandons in ~2 min of sweeping, and
+        // frame-sampled video showed the strip trailing the screen by
+        // a variable ~0 to ~1.5 s, worst early in fast motion: on a
+        // gradient rotating a full rainbow in ~2.5 s, a group held the
+        // full 1.5 s displays a colour ~216° wrong, groups taking
+        // turns in the penalty box. Dalton: "Horrible. Literally so
+        // off sync."
+        //
+        // 200 ms against the measured latency distribution (v1.10.0–
+        // v1.12.0 telemetry): healthy writes complete at a 3–8 ms mean
+        // with a typical interval max of 24–80 ms, so the bound sits
+        // ~25–60× the mean — a write silent at 200 ms is not slow, it
+        // is wedged. The one outlier on record (a single 352 ms
+        // completion in v1.12.0's busiest early window) does not argue
+        // for a larger bound: 300 ms would still falsely abandon it
+        // while charging every true wedge 50% more stale time, and
+        // covering it (~400 ms) would double the stale window to save
+        // one redundant resend. The asymmetry decides — a false
+        // abandon costs almost nothing (the late completion is
+        // swallowed by design since v1.11.0, and the rollback resends
+        // the CURRENT working colour, which by reap time is what the
+        // lamp should show anyway), while a true wedge's cost is
+        // exactly the stale window this bound sets. At 200 ms a
+        // wedged group is stale for ~200 ms + one reap cadence
+        // (~25 ms mid-glide, ≤100 ms settled) instead of ~1.5 s.
+        private const int AbandonBoundMs = 200;
         private const int SlowWriteLogMs = 1000;
         private const int WatchdogIntervalMs = 1000;
         private const int StatusLogIntervalMs = 30000;
@@ -151,7 +189,7 @@ namespace Service
         // How often the writer wakes to reap completions, run the
         // abandon reap and notice a due heartbeat / full refresh when
         // nothing else woke it first. Bounds the abandon delay
-        // to WriteTimeoutMs + ~this.
+        // to AbandonBoundMs + ~this.
         private const int WriterReapMs = 100;
         // Zone cadence and write pacing. v1.8.0 paced zone updates to a
         // 200 ms tick (5 Hz) and rationed writes behind a >16/channel
@@ -166,7 +204,7 @@ namespace Service
         // three write profiles (sustained ~7.5 writes/s in v1.7.1,
         // sparse delta-only in v1.8.0, paced in v1.8.2 — ~1 stall/min
         // each), so writes are no longer rationed for stability; they
-        // are spent on smoothness, and the 1.5 s bound + watchdog above
+        // are spent on smoothness, and the abandon bound + watchdog above
         // remain the stall safety net.
         //
         // Writes are still spaced at least WritePacingMs apart — a
@@ -690,7 +728,7 @@ namespace Service
                 // HandleAbandoned) — freed, rolled back, logged, and
                 // the session carries on. Only a cluster of abandons
                 // ends the pass (and the session) here.
-                while (session.Tracker.TryAbandon(now, WriteTimeoutMs, out var abandoned))
+                while (session.Tracker.TryAbandon(now, AbandonBoundMs, out var abandoned))
                 {
                     if (HandleAbandoned(session, abandoned, now)) return;
                 }
