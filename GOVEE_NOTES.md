@@ -1532,3 +1532,199 @@ https://github.com/panhead2016/tizen-os-ambilight-pangovee/actions/runs/52255230
 service), log receiver running, sweeping-colour test video — then
 read the `GoveeStatus` frame-rate against v1.8.2's ~1.3–1.7/s and
 judge the tracking by eye.
+
+## v1.10.0 writer thread (2026-12-28)
+
+v1.9.0 fixed the send RATE and Dalton still saw "horrible lag". The
+log acquitted the link: status deltas ~3 frames/s (triple v1.8.2's),
+acks ~12–24 ms fresh, zero stalls in the window. The remaining suspect
+was the one the arithmetic had been pointing at since v1.7.1: **the
+worker waited for every write**. Per-write completion on this stack
+was never measured directly (the 1000 ms slow-write threshold has
+still never logged a completion), but v1.7.1's serial single-write
+path sustained ~7 writes/s ⇒ ~140 ms per write, waited out in full,
+one at a time. A zone tick's 3–6 writes therefore took ~0.4–0.9 s to
+drain, and with latest-only coalescing the strip perpetually
+displayed colours up to a tick old during motion. Still scenes looked
+perfect; sweeps trailed. The wait-per-write was the lag.
+
+The protocol offers no escape through framing — govee-ble-local's
+wire layer confirms one colour + segment mask per 0x15 frame, and the
+official app streams the same way — so v1.10.0 fixes the threading
+instead: **writes can never block the colour pipeline, because the
+pipeline no longer writes.**
+
+### The architecture
+
+- **The worker plans, and only plans.** `Offer()` → EdgeFrame mailbox
+  → the worker turns each taken frame into a `GoveeDesiredState`
+  (per-segment targets on the 14-layout; the whole-strip average +
+  a fresh generation otherwise) and publishes it to a one-slot state
+  mailbox (`GoveeWriter.cs`). It never touches a GATT write in the
+  steady state. Its other jobs are unchanged: session lifecycle,
+  the drop/failure handling, the 30 s status line.
+- **A dedicated writer thread owns every steady-state GATT write**
+  (power, brightness, colour, heartbeat). It works from a
+  `WriterSession` — a per-connection object holding the GATT
+  endpoints, the session cipher, the in-flight tracker, the one-shot
+  queue, and a **fresh `GoveeZonePlanner` per session**, so the
+  planner-reset-on-(re)connect rule is the object's lifetime: the
+  writer's committed state cannot leak into a new session because
+  the object that held it is discarded. `Connect()` fills the
+  one-shots (power, brightness) before publishing the session; the
+  writer issues them ahead of any colour.
+- **Re-plan per group.** Each writer pass: declare a wedge if one is
+  due; take the newest desired state; serve a due heartbeat; serve
+  one-shots; then plan ONE colour group from the newest state, issue
+  it, and loop to plan the next group from whatever state is newest
+  by then. No group on the wire is ever older than the plan that
+  produced the previous group plus one write — against the old
+  design's full tick drain (~0.4–0.9 s), the trailing bound is now
+  about one write latency plus the pacing floor.
+- **Commit at issue.** The planner commits a group when the writer
+  issues it, not when the write completes. Any write whose fate is
+  worse than issued (fault, false result, wedge) fails the whole
+  session, and the planner is discarded with it — an optimistic
+  commit can never persist into a state the lamp isn't in. The 5 s
+  full refresh bounds the one remaining gap (a frame the stack
+  accepts but the lamp drops).
+
+### The in-flight budget: 4
+
+`MaxWritesInFlight = 4`, tracked by `GoveeWriteTracker`
+(`GoveeWriter.cs`, unit-tested). A typical zone tick plans 3–6
+groups, so 4 lets a whole typical tick be in the stack's hands at
+once. The budget's real job is bounding failure: at most 4 tasks are
+ever outstanding, the writer issues nothing more until one
+completes, and tasks therefore cannot accumulate. A write
+outstanding for more than the existing 1500 ms bound is declared
+**wedged** by the writer's reap (checked every pass and at least
+every `WriterReapMs` = 100 ms) and signalled to the worker, whose
+Drop/reconnect handles it exactly as it handled the blocking wait's
+timeout — the same failure, detected by inspection instead of by
+sitting in the wait. A wedged write costs at most one reconnect
+cycle, never a blocked pipeline: while it sits there, the planner
+keeps publishing and the remaining budget keeps the strip current
+until the teardown lands.
+
+### Heartbeat scheduling
+
+The heartbeat keeps its fixed 2 s cadence, owned by the writer and
+checked **before colour in every pass**, so it can never queue
+behind a colour drain: in the worst case it waits for one in-flight
+slot to free (~140 ms at the observed completion rate) — two orders
+of magnitude inside the lamp's ~10–11 s quiet-link patience. If the
+budget is exhausted by a wedge, the heartbeat waits with everything
+else, but the wedge bound (1.5 s) tears the session down long before
+the lamp's patience is spent, and the reconnect re-handshakes and
+resumes the cadence.
+
+### Session writes' discipline
+
+Power/brightness/heartbeat/colour all go through the writer: budget,
+pacing floor (25 ms, now measured between **issue** times — from
+completion was the serial path's bookkeeping), latency stats, and
+the failure signal. The connect-time writes stay synchronous on the
+worker by necessity — the CCCD subscribe and the handshake are a
+request/response ritual that must complete before a session exists
+to write for — but they keep the same bounded wait (`GoveeTaskWait`
+at the same 1500 ms) and now record their latencies into the same
+stats, so the discipline (bounded, measured, kind-tagged) is uniform
+even where the thread cannot be.
+
+### The latency measurement (brief point 4)
+
+`GoveeWriteStats` accumulates every completed write's latency; the
+30 s `GoveeStatus` line drains it and now reads e.g.
+`writes=812 writeAvgMs=… writeMaxMs=…`. The stats live in the **log
+line, not the status JSON**: the JSON is cumulative state the app
+renders, while an interval mean/max is a measurement with
+reset-on-read semantics that would need a schema + types + app
+change to carry a number no surface displays. The log line is the
+interval surface the service already has — every retest conclusion
+so far has been read from it.
+
+### Risks, handled explicitly
+
+- **Teardown/dispose with writes in flight.** `EndSession()` (called
+  first in `CloseClient()`, and early in `Dispose()`) unpublishes
+  the session before the client is disconnected. Every completion
+  captures its session and checks it is still the live one before
+  touching anything: a stale completion frees nothing, records
+  nothing, signals nothing. It cannot even free a slot in the new
+  session's tracker — the tracker it would touch is its own
+  session's, discarded with it.
+- **The characteristic-Value assumption.** `TryIssue` sets
+  `WriteChar.Value` immediately before the `WriteValueAsync` call
+  that consumes it; the Tizen API takes the characteristic, not a
+  byte array, so the stack must read the value during the call —
+  with up to 4 writes in flight, the design assumes each call
+  snapshots the value it was handed. The serial path never
+  overlapped writes, so this is the one assumption only the TV test
+  can prove. Its failure signature is unmistakable (segments showing
+  each other's colours), and the remedy is one constant:
+  `MaxWritesInFlight = 1` removes the overlap and keeps the whole
+  restructure (planner/writer split, re-plan per group, wedge reap)
+  intact.
+- **No unbounded accumulation.** Outstanding tasks ≤ budget (4);
+  desired states ≤ 1 (mailbox); one-shots ≤ 2 per session; the
+  notification queue was already capped. Nothing in the new path
+  allocates per frame beyond the state object the worker publishes.
+- **Thread-safety.** The state hand-off is an Interlocked swap of an
+  immutable object; the tracker and stats are lock-guarded pure
+  classes; the cipher is shared between the writer (encrypt) and the
+  notification handler (decrypt) and is safe for it (per-call RC4
+  schedule clone — see GoveeCryptoTests); the planner is touched
+  only by the writer; the failure signal is first-wins via
+  Interlocked.CompareExchange and wakes the worker, which remains
+  the only thread that tears down (the watchdog's Drop is unchanged
+  and still serialized under the teardown lock).
+- **What is NOT proven here.** The threading itself — that the Tizen
+  stack completes overlapped NoResponse writes correctly and that
+  the trailing is gone — is hardware-proven only. The unit tests
+  cover the pure bookkeeping the threading relies on
+  (`GoveeWriterTests.cs`, 20 checks: mailbox newest-wins / take /
+  clear; stats drain semantics + clamping; tracker budget refusal,
+  completion freeing, wedge = oldest past the bound at the exact
+  boundary, clear). Local validation before pushing: API6 check
+  build 0 warnings / 0 errors (warnaserror), full suite ALL TESTS
+  PASSED, protocol check clean. The TV app is untouched.
+
+### What the retest should show
+
+Install v1.10.0 (restarts the service), log receiver running,
+sweeping-colour test video for a few minutes, then judge:
+
+1. **Tracking**: the strip follows the sweep with no visible
+   trailing or stepping — the plan on the wire is never more than
+   ~one write latency behind the picture.
+2. **The latency distribution, at last**: `GoveeStatus` lines carry
+   `writes=… writeAvgMs=… writeMaxMs=…` per 30 s. Expect an average
+   in the low hundreds of ms at most (the ~140 ms arithmetic) and a
+   max under the 1000 ms slow-write threshold; if the average comes
+   back in single digits instead, the serial path's cost was the
+   waits themselves stacking, and the writer removes even more lag
+   than the arithmetic promised.
+3. **Stall behaviour unchanged**: a wedge still costs ~1.5 s +
+   reconnect, kind-tagged (`GATT write (colour) did not complete
+   within 1500 ms`); the watchdog and the honest-status grace are
+   untouched.
+4. **The Value-snapshot check**: on the split red/blue orientation
+   picture, segments must show their OWN colours — any cross-talk
+   between segments is the assumption failing, and the follow-up is
+   `MaxWritesInFlight = 1`, not a redesign.
+
+Shipped: pushed as nine content commits ending at `d0dc9e7f`
+(package.json "release: v1.10.0" at `ddb709b8`), then this section's
+notes commit; `GoveeBleOutput.cs` (64,319 bytes), `GoveeWriter.cs`
+and `GoveeZones.cs` verified byte-exact on read-back. Build run
+https://github.com/panhead2016/tizen-os-ambilight-pangovee/actions/runs/52257453984
+— conclusion **success**. Default `tv-package` artifact:
+`ambilight-tv-v1.10.0.wgt`, 297,509 bytes, SHA-256
+`8e4bda8b343cf94831292d8e693315173a9b989b69897345b964e124e4add650`
+(matched the artifact's own SHA256SUMS-tv.txt), saved to the goal's
+`files/` folder. Next step is Dalton's: install v1.10.0 (restarts
+the service), log receiver running, sweeping-colour test video —
+then read the tracking by eye, the `GoveeStatus` latency figures
+(`writes=` / `writeAvgMs=` / `writeMaxMs=`), the stall count, and
+the split-picture segment cross-check from the retest list above.
