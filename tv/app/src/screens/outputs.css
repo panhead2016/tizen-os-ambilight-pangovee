@@ -241,3 +241,18 @@
   font-weight: 500;
 }
 .out-full .out-card-sub { font-size: 17px; white-space: normal; }
+
+/* The Govee panel (1.15.0): mode radios, the control rows and the custom colour cell. */
+.gov-modes { display: flex; gap: 28px; flex-wrap: wrap; }
+.gov-rows { display: flex; flex-direction: column; gap: 6px; }
+.gov-row {
+  display: grid; grid-template-columns: 240px 1fr 220px; align-items: center; column-gap: 24px;
+  padding: 12px 16px; border-radius: 14px; border: 2px solid transparent;
+}
+.gov-row.focused { border-color: var(--ui-focus-color); }
+.gov-row-label { font-size: 24px; font-weight: 600; }
+.gov-row-bar { display: block; }
+.gov-row-value { font-size: 24px; text-align: right; }
+.gov-row-hint { grid-column: 1 / -1; }
+.gov-row-switch { display: inline-flex; }
+.gov-color-input { width: 44px; height: 44px; padding: 0; border: none; background: none; cursor: pointer; }
