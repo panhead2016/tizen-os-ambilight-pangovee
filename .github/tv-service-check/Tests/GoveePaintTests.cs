@@ -1,7 +1,12 @@
-// Tests for the Govee PAINT frames and the paint planner (v1.14.0) —
-// the 0x15 sub-op 4 frame that carries four segments' exact colours
-// per message, paged, and the page-level delta planner that feeds it
-// (GoveeProtocol.PaintPage / GoveePaintPlanner).
+// Tests for the Govee PAINT frames and the paint planner (v1.14.0;
+// COMPLETE SETS since v1.14.1) — the 0x15 sub-op 4 frame that carries
+// four segments' exact colours per message, paged, and the planner
+// that feeds it (GoveeProtocol.PaintPage / GoveePaintPlanner). Since
+// v1.14.1 the planner emits repaints as complete sets — all pages, in
+// order, from one latched snapshot — where v1.14.0's page-level delta
+// emitted partial sets; the planner-semantics checks below pin the
+// set discipline (and the session-start reset contract), and the
+// frame checks pin the wire format.
 //
 // The frame vectors are derived from the external source the build is
 // based on — theoryofchao/govee-tv-backlight-sync (MIT),
@@ -77,12 +82,28 @@ namespace Service
             Check(ten.PageCount == 3 && ten.PageMask(2) == 0x300UL,
                 "paintplanner: 10 segments are 3 pages, the last carrying segments 8-9");
 
-            // ---- a first plan paints every page, each carrying its
-            // own segments' exact colours from the target array.
+            // ---- the session-start reset precedes the first set
+            // (v1.14.1): a fresh planner owes the reset — Plan emits
+            // nothing, however different the targets are — until the
+            // writer records the masked reset frame's commit
+            // (CommitUniform with the colour it carried).
+            // GoveeBleOutput is Tizen-bound and not in this compile
+            // set, so the ordering contract is pinned here, at the
+            // planner: no paint page of a session can precede its
+            // reset.
             var distinct = ZoneTargets(s => ((byte)(s * 18), (byte)(250 - s * 7), (byte)(s * 3)));
-            planner.Reset();
-            var plan = planner.Plan(distinct, 1000);
-            Check(plan.Length == 4, "paintplanner: the first plan is all 4 pages");
+            Check(planner.ResetOwed, "paintplanner: a fresh planner owes the session-start reset");
+            Check(planner.Plan(distinct, 1000).Length == 0,
+                "paintplanner: no paint page is planned before the reset is recorded");
+            Check(!planner.TakeSetStarted(), "paintplanner: no set latches before the reset");
+            planner.CommitUniform(50, 60, 70);
+            Check(!planner.ResetOwed, "paintplanner: recording the reset's uniform commit clears the debt");
+
+            // ---- the first plan after the reset is a complete set:
+            // all 4 pages, in order, each carrying its own segments'
+            // exact colours from the target array.
+            var plan = planner.Plan(distinct, 1100);
+            Check(plan.Length == 4, "paintplanner: the first plan is a complete set of all 4 pages");
             bool slices = plan.Length == 4;
             for (int p = 0; p < 4 && slices; p++)
             {
@@ -93,80 +114,115 @@ namespace Service
                     slices &= plan[p].Rgb[i] == distinct[4 * p * 3 + i];
             }
             Check(slices, "paintplanner: each page carries its own segments' exact target colours, in page order");
+            Check(planner.SetInProgress, "paintplanner: a latched set is in progress until its pages commit");
+            Check(planner.TakeSetStarted() && !planner.TakeSetStarted(),
+                "paintplanner: a latched set reports started exactly once");
             CommitAllPages(planner, plan);
-            Check(planner.Plan(distinct, 1100).Length == 0, "paintplanner: committed pages are not resent");
+            Check(!planner.SetInProgress, "paintplanner: committing the last owed page completes the set");
+            Check(planner.Plan(distinct, 1200).Length == 0, "paintplanner: a completed set is not resent");
 
-            // ---- page-level delta: ONE segment's change dirties only
-            // its page, and the resent page carries the CURRENT targets
-            // of all its segments (the page is the unit on the wire).
+            // ---- repaint-level delta (v1.14.1): ONE segment's change
+            // past the tolerance emits the COMPLETE set — all 4 pages,
+            // in order, carrying the current targets. (v1.14.0 resent
+            // only the changed segment's page; partial sets are the
+            // defect this build removes.)
             var moved = (byte[])distinct.Clone();
             moved[3 * 6] = (byte)(6 * 18 + tol + 1);   // segment 6 lives on page 1
-            var onePage = planner.Plan(moved, 1200);
-            Check(onePage.Length == 1 && onePage[0].Page == 1,
-                "paintplanner: one segment's change resends only its page");
-            Check(onePage.Length == 1 && onePage[0].Rgb[3 * 2] == (byte)(6 * 18 + tol + 1)
-                  && onePage[0].Rgb[0] == distinct[3 * 4],
-                "paintplanner: the resent page carries the current targets of all four of its segments");
-            CommitAllPages(planner, onePage);
+            var fullSet = planner.Plan(moved, 1300);
+            Check(fullSet.Length == 4 && fullSet[0].Page == 0 && fullSet[1].Page == 1
+                  && fullSet[2].Page == 2 && fullSet[3].Page == 3,
+                "paintplanner: one segment's change emits the complete set, pages 0-3 in order");
+            Check(fullSet.Length == 4 && fullSet[1].Rgb[3 * 2] == (byte)(6 * 18 + tol + 1)
+                  && fullSet[0].Rgb[0] == distinct[0] && fullSet[3].Rgb[0] == distinct[3 * 12],
+                "paintplanner: the set carries the current targets, changed and unchanged alike");
+            CommitAllPages(planner, fullSet);
 
             // ---- the tolerance boundary is the masked planner's: a
-            // move of exactly the tolerance stays home, one more goes.
+            // move of exactly the tolerance stays home; one more emits
+            // a set.
             var nudged = (byte[])moved.Clone();
             nudged[3 * 9] = (byte)(nudged[3 * 9] + tol);   // segment 9, page 2
-            Check(planner.Plan(nudged, 1300).Length == 0, "paintplanner: a move of exactly the tolerance is not resent");
+            Check(planner.Plan(nudged, 1400).Length == 0, "paintplanner: a move of exactly the tolerance is not resent");
             nudged[3 * 9] = (byte)(nudged[3 * 9] + 1);
-            var past = planner.Plan(nudged, 1400);
-            Check(past.Length == 1 && past[0].Page == 2, "paintplanner: a move past the tolerance resends that segment's page");
+            var past = planner.Plan(nudged, 1500);
+            Check(past.Length == 4, "paintplanner: a move past the tolerance emits a complete set");
             CommitAllPages(planner, past);
 
-            // ---- a partial commit leaves the other pages dirty.
-            var pp = new GoveePaintPlanner(14, tol, GoveePaintPlanner.FullRefreshMs);
-            pp.Reset();
-            var all = pp.Plan(distinct, 2000);
-            pp.Commit(all[0].Page, all[0].Rgb);
-            pp.Commit(all[1].Page, all[1].Rgb);
-            var rest = pp.Plan(distinct, 2100);
+            // ---- a set is LATCHED: mid-set, Plan returns the set's
+            // remaining pages from its snapshot — a newer target does
+            // not rewrite the set being emitted; it is judged once the
+            // set completes.
+            var sp = new GoveePaintPlanner(14, tol, GoveePaintPlanner.FullRefreshMs);
+            sp.CommitUniform(50, 60, 70);
+            var setA = sp.Plan(distinct, 2000);
+            sp.Commit(setA[0].Page, setA[0].Rgb);
+            sp.Commit(setA[1].Page, setA[1].Rgb);
+            var shifted = ZoneTargets(s => ((byte)(200 - s * 9), (byte)(s * 11), (byte)(90 + s)));
+            var rest = sp.Plan(shifted, 2100);
             Check(rest.Length == 2 && rest[0].Page == 2 && rest[1].Page == 3,
-                "paintplanner: uncommitted pages stay dirty, in page order");
+                "paintplanner: mid-set, the remaining pages are still owed, in page order");
+            bool fromSnapshot = rest.Length == 2;
+            if (fromSnapshot)
+                for (int i = 0; i < rest[0].Rgb.Length; i++)
+                    fromSnapshot &= rest[0].Rgb[i] == distinct[4 * 2 * 3 + i];
+            Check(fromSnapshot, "paintplanner: mid-set pages carry the latched snapshot, not the newer targets");
+            CommitAllPages(sp, rest);
+            var setB = sp.Plan(shifted, 2200);
+            Check(setB.Length == 4 && setB[0].Rgb[0] == shifted[0],
+                "paintplanner: once the set completes, the newer targets latch a fresh complete set");
+            CommitAllPages(sp, setB);
 
-            // ---- Uncommit (the abandon rollback): exactly the page's
-            // segments are replanned, no others.
-            var up = new GoveePaintPlanner(14, tol, GoveePaintPlanner.FullRefreshMs);
-            up.Reset();
-            CommitAllPages(up, up.Plan(distinct, 3000));
-            Check(up.Plan(distinct, 3100).Length == 0, "paintplanner: committed pages are stable before the rollback");
-            up.Uncommit(up.PageMask(2));
-            var replan = up.Plan(distinct, 3200);
-            Check(replan.Length == 1 && replan[0].Page == 2,
-                "paintplanner: an abandoned page resends whole, and only that page");
-            CommitAllPages(up, replan);
-            Check(up.Plan(distinct, 3300).Length == 0, "paintplanner: a recommitted page is stable again");
-            up.Uncommit(GoveeProtocol.AllSegmentsMask(14));
-            Check(up.Plan(distinct, 3400).Length == 4, "paintplanner: uncommitting everything repaints every page");
+            // ---- an abandoned page ABORTS the set (v1.14.1): the
+            // next plan is a fresh complete set from the newest
+            // targets, never a resumption — a partial sequence is
+            // never the last thing the lamp is left holding.
+            var ap = new GoveePaintPlanner(14, tol, GoveePaintPlanner.FullRefreshMs);
+            ap.CommitUniform(50, 60, 70);
+            var aborted = ap.Plan(distinct, 3000);
+            ap.Commit(aborted[0].Page, aborted[0].Rgb);
+            ap.Uncommit(ap.PageMask(1));
+            Check(!ap.SetInProgress, "paintplanner: an abandon aborts the set being emitted");
+            var freshSet = ap.Plan(distinct, 3100);
+            Check(freshSet.Length == 4 && freshSet[0].Page == 0 && freshSet[3].Page == 3,
+                "paintplanner: after a mid-set abandon, the next plan is a fresh complete set");
+            CommitAllPages(ap, freshSet);
+            Check(ap.Plan(distinct, 3200).Length == 0, "paintplanner: the fresh set settles once committed");
 
-            // ---- full refresh: due on the cadence, not before — and
-            // every page is genuinely repainted across the passes it
-            // takes (the pending-refresh bits survive a partial
-            // commit, unlike a pure delta plan).
+            // ---- the post-set rollback (a completed set's page
+            // abandoned, the v1.11.0 reap path): the resend is a
+            // complete set too — the regression pin for the v1.14.0
+            // defect, which resent the lone page.
+            ap.Uncommit(ap.PageMask(2));
+            var resend = ap.Plan(distinct, 3300);
+            Check(resend.Length == 4, "paintplanner: an abandoned page resends as a complete set, never a lone page");
+            CommitAllPages(ap, resend);
+            Check(ap.Plan(distinct, 3400).Length == 0, "paintplanner: a recommitted set is stable again");
+            ap.Uncommit(GoveeProtocol.AllSegmentsMask(14));
+            Check(ap.Plan(distinct, 3500).Length == 4, "paintplanner: uncommitting everything repaints a complete set");
+
+            // ---- full refresh: a set at least every FullRefreshMs —
+            // due on the cadence, not before. The refresh IS a set:
+            // it latches complete and settles like any other. (The
+            // first plan after the reset always latches: the refresh
+            // clock starts unset, so the session's baseline repaint
+            // is a set too.)
             var fp = new GoveePaintPlanner(14, tol, 5000);
             var uniform = ZoneTargets(s => ((byte)50, (byte)60, (byte)70));
-            fp.Reset();
-            CommitAllPages(fp, fp.Plan(uniform, 1000));
+            fp.CommitUniform(50, 60, 70);
+            var baseline = fp.Plan(uniform, 1000);
+            Check(baseline.Length == 4, "paintplanner: the first plan after the reset is a complete baseline set");
+            CommitAllPages(fp, baseline);
             Check(fp.Plan(uniform, 5999).Length == 0, "paintplanner: no full refresh before the cadence");
             var refresh = fp.Plan(uniform, 6000);
-            Check(refresh.Length == 4, "paintplanner: the full refresh repaints all 4 pages on the cadence");
-            fp.Commit(refresh[0].Page, refresh[0].Rgb);
-            var owed = fp.Plan(uniform, 6100);
-            Check(owed.Length == 3 && owed[0].Page == 1 && owed[2].Page == 3,
-                "paintplanner: an interrupted refresh still owes the pages it has not repainted");
-            CommitAllPages(fp, owed);
+            Check(refresh.Length == 4, "paintplanner: the full refresh is a complete set on the cadence");
+            CommitAllPages(fp, refresh);
             Check(fp.Plan(uniform, 6200).Length == 0, "paintplanner: a completed refresh settles until the next cadence");
 
             // ---- CommitUniform: a whole-strip paint (the fallback's
-            // frame) is every segment's committed colour in this
-            // planner's books too.
+            // frame — and the session-start reset's shape) is every
+            // segment's committed colour in this planner's books too.
             var cp = new GoveePaintPlanner(14, tol, GoveePaintPlanner.FullRefreshMs);
-            cp.Reset();
+            cp.CommitUniform(50, 60, 70);
             CommitAllPages(cp, cp.Plan(distinct, 4000));
             cp.CommitUniform(50, 60, 70);
             Check(cp.Plan(uniform, 4100).Length == 0,
@@ -174,8 +230,27 @@ namespace Service
             var oneOff = (byte[])uniform.Clone();
             oneOff[3 * 12] = 120;   // segment 12, page 3
             var offPlan = cp.Plan(oneOff, 4200);
-            Check(offPlan.Length == 1 && offPlan[0].Page == 3,
-                "paintplanner: after a uniform paint, one segment's change dirties only its page");
+            Check(offPlan.Length == 4,
+                "paintplanner: after a uniform paint, one segment's change emits a complete set");
+
+            // ---- Reset() starts a new session's books: the reset is
+            // owed again, and nothing plans until it is recorded.
+            cp.Reset();
+            Check(cp.ResetOwed && cp.Plan(distinct, 5000).Length == 0,
+                "paintplanner: Reset re-arms the session-start reset");
+            cp.CommitUniform(50, 60, 70);
+            Check(cp.Plan(distinct, 5100).Length == 4,
+                "paintplanner: after Reset and the recorded reset, planning resumes with a complete set");
+
+            // ---- set emission is layout-general: 10 segments latch
+            // a 3-page set, in order, the last page short.
+            ten.CommitUniform(50, 60, 70);
+            var tenTargets = new byte[30];
+            for (int i = 0; i < tenTargets.Length; i++) tenTargets[i] = (byte)(i * 5 + 10);
+            var tenSet = ten.Plan(tenTargets, 6000);
+            Check(tenSet.Length == 3 && tenSet[0].Page == 0 && tenSet[1].Page == 1
+                  && tenSet[2].Page == 2 && tenSet[2].Rgb.Length == 6,
+                "paintplanner: 10 segments latch a complete 3-page set, in order");
         }
     }
 }
