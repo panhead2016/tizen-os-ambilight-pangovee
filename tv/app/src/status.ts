@@ -1,8 +1,7 @@
-// Turns the service status and the controllers into what Home shows: status rows, the
+// Turns the service status into what Home shows: status rows, the problem banner and the header pill.
 // problem banner and the header pill. Same verdicts as the old launcher's status panel.
 
-import { type Controller, unreachable } from './controllers';
-import { type CaptureStatus, type Esp32OutputStatus, type GoveeOutputStatus, type HyperHdrOutputStatus, LedMode, type ServiceStatus } from '@ambilight/protocol';
+import { type CaptureStatus, type GoveeOutputStatus } from '@ambilight/protocol';
 import type { ServiceLink } from './data';
 
 export type Tone = 'ok' | 'warn' | 'bad' | 'off';
@@ -21,24 +20,12 @@ export interface Problem {
   /** Technical detail (the service's error message), shown smaller. */
   detail?: string;
   hints?: string[];
-  action?: 'start' | 'search';
-  /** The problem concerns a controller: offer "Controller details". */
-  controller?: boolean;
+  action?: 'start';
 }
 
 /** Capture "running" but no frame for this long. */
 const STALL_MS = 2000;
-/** A controller that got a UDP frame within this window is receiving. */
-const RECEIVING_MS = 2000;
-
 export const fps = (c: CaptureStatus) => (c.frameMs && c.frameMs > 0 ? (1000 / c.frameMs).toFixed(1) : '0');
-
-const ago = (ms: number) => {
-  const s = Math.max(0, Math.round(ms / 1000));
-  if (s < 60) return `${s} s ago`;
-  const m = Math.round(s / 60);
-  return m < 60 ? `${m} min ago` : `${Math.round(m / 60)} h ago`;
-};
 
 const retry = (c: CaptureStatus) => (c.retryInMs != null ? `retry in ${Math.ceil(c.retryInMs / 1000)} s` : '');
 
@@ -107,55 +94,14 @@ export function captureRow(link: ServiceLink, compact: boolean): Row {
   return { title, detail: `Unknown state: ${String(c.state)}`, value: '—', tone: 'off' };
 }
 
-export function controllerTitle(i: number, count: number) {
-  return count > 1 ? `LED controller ${i + 1}` : 'LED controller';
-}
-
-/**
- * prev: the status before `status` — UDP has no replies, so without the controller's own
- * /metrics "sending" means the service handed frames to the network.
- */
-export function controllerRow(c: Controller, title: string, status: ServiceStatus | null, prev: ServiceStatus | null): Row {
-  const detail = `ESP32 · ${c.host}`;
-  if (!c.present) return { title, detail: `Searching · last seen ${ago(Date.now() - c.lastSeenAt)}`, value: 'Not found', tone: 'warn' };
-  if (unreachable(c)) return { title, detail, value: 'Not answering', tone: 'warn' };
-  if (!c.config) return { title, detail, value: 'Connecting', tone: 'off' };
-  if (!c.config.power) return { title, detail, value: 'Off', tone: 'off' };
-  if (c.config.led_mode === LedMode.plain) return { title, detail, value: 'Static color', tone: 'ok' };
-
-  const capturing = status != null && live(status.capture);
-  const m = c.metrics;
-  if (m && typeof m.last_frame_ms === 'number') {
-    if (m.last_frame_ms >= 0 && m.last_frame_ms < RECEIVING_MS) return { title, detail, value: 'Streaming', tone: 'ok' };
-    return capturing ? { title, detail, value: 'No frames', tone: 'warn' } : { title, detail, value: 'Waiting', tone: 'off' };
-  }
-  const e: Esp32OutputStatus | undefined = status?.esp32;
-  const p: Esp32OutputStatus | undefined = prev?.esp32;
-  if (e?.enabled) {
-    const before = p?.enabled ? p : { framesSent: 0, sendErrors: 0 };
-    if (e.sendErrors > before.sendErrors) return { title, detail: `Sending fails: ${e.lastError ?? ''}`, value: 'Failing', tone: 'bad' };
-    if (e.framesSent > before.framesSent) return { title, detail, value: 'Sending', tone: 'ok' };
-  }
-  return capturing ? { title, detail, value: 'No frames sent', tone: 'warn' } : { title, detail, value: 'Waiting', tone: 'off' };
-}
-
-export function hyperHdrRow(link: ServiceLink): Row {
-  const title = 'HyperHDR';
-  if (link.kind !== 'up') return { title, detail: '—', value: '—', tone: 'off' };
-  const h: HyperHdrOutputStatus = link.status.hyperhdr;
-  if (!h.enabled) return { title, detail: 'Not set up', value: 'Off', tone: 'off' };
-  if (h.connected && h.replies > 0) return { title, detail: h.endpoint, value: 'Connected', tone: 'ok' };
-  if (h.connected) return { title, detail: h.endpoint, value: 'Connecting', tone: 'warn' };
-  return { title, detail: h.lastError ? `${h.endpoint} · ${h.lastError}` : h.endpoint, value: 'Not connected', tone: 'bad' };
-}
-
 /** A Govee outage younger than this is a reconnect in flight, not an error (see goveeRow). */
 const GOVEE_RECONNECT_GRACE_MS = 30000;
 
 /**
- * The Govee BLE output's one-line state, shared by Home, Outputs and Diagnostics. The
- * output is configured in the package file (res/ambilight.json), so there is no switch
- * anywhere: this only reports. A service older than 1.6.0 has no govee section at all.
+ * The Govee BLE output's one-line state, shared by Home, the Govee panel and Diagnostics.
+ * A service older than 1.6.0 has no govee section at all. While connected, a runtime mode
+ * other than ambilight (set-govee, service 1.15.0+) names the value instead of Connected:
+ * a picked colour is a lamp, not a feed.
  */
 export function goveeRow(link: ServiceLink): Row {
   const title = 'Govee backlight';
@@ -165,7 +111,11 @@ export function goveeRow(link: ServiceLink): Row {
   if (!g.enabled) return { title, detail: 'Not set up', value: 'Off', tone: 'off' };
   const session = g.session === 'aes_rc4_psk' ? 'Encrypted session' : 'Plaintext session';
   const name = g.deviceName ?? g.target;
-  if (g.connected) return { title, detail: `${name} · ${session}`, value: 'Connected', tone: 'ok' };
+  if (g.connected) {
+    if (g.mode === 'manual') return { title, detail: `${name} · ${g.manualColor ?? 'Static colour'}`, value: 'Static colour', tone: 'ok' };
+    if (g.mode === 'calibration') return { title, detail: `${name} · Zone check running`, value: 'Test pattern', tone: 'warn' };
+    return { title, detail: `${name} · ${session}`, value: 'Connected', tone: 'ok' };
+  }
   // The session self-heals: a stalled write drops it and the service
   // reconnects within seconds, so a fresh outage is a reconnect in flight
   // (amber), not a failure — presenting every blip as a red Error made the
@@ -193,10 +143,8 @@ export function goveeRow(link: ServiceLink): Row {
   return { title, detail: `Searching for ${g.target} · ${session}`, value: 'Searching', tone: 'warn' };
 }
 
-const CONTROLLER_HINTS = ['Is the controller powered?', 'Same Wi-Fi as the TV?', 'Hotspot “ambilight-setup” visible on a phone?'];
-
 /** Everything that needs the user's attention, most important first. */
-export function problems(link: ServiceLink, controllers: Controller[]): Problem[] {
+export function problems(link: ServiceLink): Problem[] {
   if (link.kind === 'checking') return [];
   if (link.kind === 'down') {
     if (link.reason === 'unavailable') {
@@ -239,38 +187,6 @@ export function problems(link: ServiceLink, controllers: Controller[]): Problem[
     out.push(software(c)
       ? { tone: 'bad', title: `${softwareName(c)} returns errors`, text: `Every capture of the picture fails (ret=${c.lastBadRet}). The service gives up and retries if it goes on.` }
       : { tone: 'bad', title: 'Capture does not work on this TV', text: `Every read of the screen colors fails (ret=${c.lastBadRet}).` });
-  }
-
-  // The ESP32 output switched off (Outputs, or res/ambilight.json): a HyperHDR-only setup must
-  // never hear about a missing controller.
-  if (s.esp32.enabled && s.outputs.esp32.enabled) {
-    const present = controllers.filter((x) => x.present);
-    if (!s.esp32.hosts.length) {
-      const lost = controllers.filter((x) => !x.present).sort((a, b) => b.lastSeenAt - a.lastSeenAt)[0];
-      out.push(lost
-        ? {
-          tone: 'warn', action: 'search', controller: true, hints: CONTROLLER_HINTS,
-          title: 'The LED controller stopped answering',
-          text: `Last seen ${ago(Date.now() - lost.lastSeenAt)} at ${lost.host}. ${live(c) ? 'The screen is still captured; the colors have nowhere to go. ' : ''}The TV keeps searching every 10 s.`,
-        }
-        : {
-          tone: 'warn', action: 'search', hints: CONTROLLER_HINTS,
-          title: 'No LED controller found',
-          text: 'The TV looks for controllers on the local network and keeps searching every 10 s.',
-        });
-    } else {
-      for (const x of present) {
-        if (!unreachable(x)) continue;
-        out.push({
-          tone: 'warn', action: 'search', controller: true,
-          title: `The LED controller at ${x.host} does not answer`,
-          text: x.lastOkAt
-            ? `It stopped answering ${ago(Date.now() - x.lastOkAt)}. The TV still sends it the colors, but brightness and mode can't be changed.`
-            : 'The TV found it on the network, but it does not answer the app. Update the controller firmware if it is older than this app.',
-          detail: x.error,
-        });
-      }
-    }
   }
 
   if (s.configWarnings.length) {
