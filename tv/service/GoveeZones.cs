@@ -153,6 +153,7 @@ namespace Service
         private readonly byte[] _lastSent;   // the colour the lamp was last told, per segment
         private readonly bool[] _known;      // false until a segment's first committed write
         private long _lastFullTicks = long.MinValue;
+        private int _cursor;          // segment the next plan starts from (round-robin)
 
         public GoveeZonePlanner(int segmentCount, int tolerance, int fullRefreshMs)
         {
@@ -174,10 +175,12 @@ namespace Service
         {
             Array.Clear(_known, 0, _known.Length);
             _lastFullTicks = long.MinValue;
+            _cursor = 0;
         }
 
         // The masked colour frames to write for these per-segment target
-        // colours (segment order, 3 bytes each), in segment order.
+        // colours (segment order, 3 bytes each), starting after the last
+        // committed group so a busy low segment cannot starve the others.
         // Empty when nothing changed and no full refresh is due.
         public (ulong Mask, byte R, byte G, byte B)[] Plan(byte[] targetRgb, long nowTicks)
         {
@@ -185,8 +188,9 @@ namespace Service
                 throw new ArgumentException($"expected {_segmentCount * 3} target bytes", nameof(targetRgb));
             bool full = _lastFullTicks == long.MinValue || nowTicks - _lastFullTicks >= _fullRefreshMs;
             var groups = new List<(ulong Mask, byte R, byte G, byte B)>();
-            for (int s = 0; s < _segmentCount; s++)
+            for (int k = 0; k < _segmentCount; k++)
             {
+                int s = (_cursor + k) % _segmentCount;
                 byte r = targetRgb[3 * s], g = targetRgb[3 * s + 1], b = targetRgb[3 * s + 2];
                 if (!full && _known[s] && !Differs(s, r, g, b)) continue;
                 int gi = -1;
@@ -206,6 +210,14 @@ namespace Service
         // the stack: the masked segments now show exactly this colour.
         public void Commit(ulong mask, byte r, byte g, byte b)
         {
+            // Move past the group's first segment in rotation order.
+            for (int k = 0; k < _segmentCount; k++)
+            {
+                int s = (_cursor + k) % _segmentCount;
+                if ((mask & (1UL << s)) == 0) continue;
+                _cursor = (s + 1) % _segmentCount;
+                break;
+            }
             for (int s = 0; s < _segmentCount; s++)
             {
                 if ((mask & (1UL << s)) == 0) continue;
