@@ -37,11 +37,12 @@ namespace Service
     // with a periodic full refresh (GoveeZones.cs has the mapping and the
     // planner). Any other segment count keeps the first-cut mapping: one
     // frame per EdgeFrame with the average of all edge samples and a mask
-    // covering every configured segment. Since v1.12.0 both paths plan
-    // from INTERPOLATED colours: the writer's easer (GoveeWriter.cs)
-    // chases each capture target on a 25 ms tick and the lamp is sent the
-    // in-between colours, so motion glides instead of stepping between
-    // the capture's ~7 fps snapshots; scene-cut deltas snap. See
+    // covering every configured segment. Since v1.13.0 both paths plan
+    // from the newest frame's EXACT colours, and colour writes are
+    // rate-capped at 10/second (GoveeColourCap, GoveeWriter.cs): the
+    // v1.12.0 easer that chased each target on a 25 ms tick is out of
+    // the send path — its in-between stream flooded this lamp into
+    // smeared, dim mud while settled colours displayed perfectly. See
     // GOVEE_NOTES.md.
     sealed class GoveeBleOutput : IDisposable
     {
@@ -219,14 +220,15 @@ namespace Service
         // coalesce in the mailbox — the plan rate self-throttles instead
         // of queueing stale colours.
         //
-        // v1.12.0: the interpolation tick (GoveeInterpolator.TickMs) is
-        // this same 25 ms, deliberately — the easer never steps faster
-        // than writes can be issued, so every tick's working colours
-        // are plannable within the pacing budget (a sweep's ~2–6 groups
-        // per tick at the floor is 50–150 ms of wire time per tick
-        // worst case; the tick clock simply lets the glide run at the
-        // wire's pace on such content, and the re-plan per group keeps
-        // each group fresher than the tick that spawned it).
+        // v1.12.0 set the interpolation tick to this same 25 ms and the
+        // writer planned from the easer's working colours. v1.13.0
+        // takes the easer OUT of the send path (see GOVEE_NOTES): the
+        // writer plans from the newest desired state's exact colours
+        // again, and colour writes pass through a harder gate than this
+        // floor — GoveeColourCap's 100 ms slot (10 colour writes/s) in
+        // GoveeWriter.cs. This 25 ms floor still spaces ALL writes
+        // (heartbeats and one-shots included; they are exempt from the
+        // cap, not from pacing).
         private const int WritePacingMs = 25;
 
         private readonly GoveeSettings _settings;
@@ -280,7 +282,7 @@ namespace Service
         private int _backoffMs = 1000;
         private int _consecutiveFailures;           // reset by the first successful colour write
         private long _framesSent;
-        private long _interpTicks;                  // interpolation ticks that moved a colour (v1.12.0; writer increments, the status line drains)
+        private long _colourCapped;                 // colour groups the rate cap turned away (v1.13.0; writer increments, the status line drains)
         private long _writeErrors;
         private long _notifications;
         private volatile string _lastError;
@@ -446,20 +448,20 @@ namespace Service
                     // also carries the interval's ABANDONED writes — the
                     // count that replaces the drop count as the wedge
                     // metric, now that a wedge costs a frame-group rather
-                    // than the session. Since v1.12.0 it also carries the
-                    // interval's interpolation ticks (interp=): the
-                    // easer steps that actually moved a colour — the
-                    // stream rate the glide adds between capture frames,
-                    // read against writes= (a tick whose working colours
-                    // all sit within tolerance of the lamp sends none).
+                    // than the session. Since v1.13.0 it also carries the
+                    // interval's rate-cap deferrals (capped=): drain
+                    // passes that found a colour group ready to send but
+                    // the cap's slot closed — the cap's fingerprint, read
+                    // against writes= (it replaces v1.12.0's interp=,
+                    // whose stream no longer exists).
                     long statusNow = Environment.TickCount64;
                     if (statusNow >= _nextStatusLogTicks)
                     {
                         _nextStatusLogTicks = statusNow + StatusLogIntervalMs;
                         long lastNotification = Interlocked.Read(ref _lastNotificationTicks);
                         _writeStats.Drain(out long writeCount, out long writeAvgMs, out long writeMaxMs, out long abandons);
-                        long interpTicks = Interlocked.Exchange(ref _interpTicks, 0);
-                        _log("GoveeStatus", Invariant($"frames={Interlocked.Read(ref _framesSent)} notifications={Interlocked.Read(ref _notifications)} lastAckAgeMs={(lastNotification == 0 ? -1 : statusNow - lastNotification)} writes={writeCount} writeAvgMs={writeAvgMs} writeMaxMs={writeMaxMs} abandons={abandons} interp={interpTicks} session={(_settings.UseEncryption ? GoveeSettings.EncryptionAesRc4Psk : GoveeSettings.EncryptionNone)}"));
+                        long capped = Interlocked.Exchange(ref _colourCapped, 0);
+                        _log("GoveeStatus", Invariant($"frames={Interlocked.Read(ref _framesSent)} notifications={Interlocked.Read(ref _notifications)} lastAckAgeMs={(lastNotification == 0 ? -1 : statusNow - lastNotification)} writes={writeCount} writeAvgMs={writeAvgMs} writeMaxMs={writeMaxMs} abandons={abandons} capped={capped} session={(_settings.UseEncryption ? GoveeSettings.EncryptionAesRc4Psk : GoveeSettings.EncryptionNone)}"));
                     }
 
                     // Every offered frame becomes the newest desired state
@@ -529,8 +531,7 @@ namespace Service
         // teardown: the GATT endpoints, the session cipher, a NEW zone
         // planner (so "planner reset on (re)connect" is the object's
         // lifetime, not a method — the writer's committed state can never
-        // leak into a new session), the colour interpolators (v1.12.0,
-        // fresh for the same reason), the in-flight tracker, and the
+        // leak into a new session), the in-flight tracker, and the
         // queue of session one-shots (power, brightness) that open the
         // session.
         // The output publishes the live session with a Volatile write;
@@ -564,32 +565,31 @@ namespace Service
             public GoveeDesiredState Current;                  // writer-owned: newest state taken
             public long NextHeartbeatTicks;                    // writer-owned
             public long LastIssueTicks;                        // writer-owned (pacing)
-            // The colour interpolators (v1.12.0), per session like the
-            // planner: a fresh session's easers start unsettled at
-            // nothing, so the first target snaps and the first paint is
-            // exact. ZoneEaser exists exactly when Planner does; the
-            // strip easer always exists (the fallback's single colour).
-            public readonly GoveeInterpolator ZoneEaser;       // null: whole-strip output
-            public readonly GoveeInterpolator StripEaser = new GoveeInterpolator(3, 3);
-            public long NextStepTicks;                         // writer-owned: next interpolation tick due
-            // Whole-strip paint bookkeeping (v1.12.0): paints are
-            // sequenced (PaintSeq), the newest issued paint's sequence
-            // is LastPaintSeq, and StripPainted is the colour that paint
-            // handed the lamp — the delta the next paint is judged
-            // against, and the state an abandoned paint forgets.
-            public long PaintSeq;                              // writer-owned
-            public long LastPaintSeq = -1;                     // writer-owned
-            public readonly byte[] StripPainted = new byte[3]; // writer-owned
-            public bool StripPaintedKnown;                     // writer-owned
+            // The colour-rate cap (v1.13.0), per session like the
+            // planner: a fresh session's gate starts open, so its first
+            // colour write is immediate.
+            public readonly GoveeColourCap ColourCap = new GoveeColourCap();
+            // A colour group was planned and ready at the last colour
+            // step but has not been sent (the cap's slot was closed, or
+            // the pass ended behind an in-flight write): WriterWaitMs
+            // wakes the writer for the slot instead of the reap cadence.
+            // Cleared when a plan finds the lamp already current.
+            public bool ColourOwed;                            // writer-owned
+            // Whole-strip paint bookkeeping (v1.11.0 semantics, restored
+            // in v1.13.0 when the easer came out of the path): the
+            // generation of the newest state the writer has painted.
+            // A state whose generation differs gets painted, exactly;
+            // an abandoned paint unmarks it (back to -1) so the current
+            // state repaints.
+            public long LastStripGeneration = -1;              // writer-owned
 
             public WriterSession(BluetoothGattClient client, BluetoothGattCharacteristic writeChar,
-                GoveeCrypto.FrameCipher cipher, GoveeZonePlanner planner, GoveeInterpolator zoneEaser)
+                GoveeCrypto.FrameCipher cipher, GoveeZonePlanner planner)
             {
                 Client = client;
                 WriteChar = writeChar;
                 Cipher = cipher;
                 Planner = planner;
-                ZoneEaser = zoneEaser;
             }
         }
 
@@ -602,9 +602,6 @@ namespace Service
             var session = new WriterSession(client, writeChar, Volatile.Read(ref _cipher),
                 _zonesEnabled
                     ? new GoveeZonePlanner(_settings.SegmentCount, GoveeZonePlanner.ColourTolerance, GoveeZonePlanner.FullRefreshMs)
-                    : null,
-                _zonesEnabled
-                    ? new GoveeInterpolator(_settings.SegmentCount * 3, 3)
                     : null);
             session.OneShots.Enqueue((GoveeProtocol.Power(true), "power"));
             session.OneShots.Enqueue((GoveeProtocol.Brightness(_settings.Brightness), "brightness"));
@@ -650,8 +647,8 @@ namespace Service
                 // Woken by: a published state, a write completion, a
                 // session change — or the wait, whose length the last
                 // drain pass set (WriterWaitMs): the reap cadence at
-                // rest, the interpolation tick while an easer is
-                // mid-glide (v1.12.0).
+                // rest, the colour cap's next slot while a colour write
+                // is owed (v1.13.0).
                 WaitHandle.WaitAny(waits, session == null ? 200 : waitMs);
                 if (token.IsCancellationRequested) break;
                 session = Volatile.Read(ref _writerSession);
@@ -663,31 +660,21 @@ namespace Service
         }
 
         // How long the writer may sleep after a drain pass (writer
-        // thread only). While the active easer is mid-glide, the next
-        // interpolation tick is the deadline — sleep until it, so the
-        // glide advances on its 25 ms clock rather than the 100 ms reap
-        // cadence; once settled, the reap cadence again bounds how late
-        // the abandon reap, a due heartbeat and a due full refresh can
-        // be noticed when nothing else stirs.
+        // thread only). While a colour write is owed and the rate cap's
+        // next slot opens before the reap cadence, the slot is the
+        // deadline — sleep until it, so the write issues on its slot
+        // rather than up to a cadence late; otherwise the reap cadence
+        // bounds how late the abandon reap, a due heartbeat and a due
+        // full refresh can be noticed when nothing else stirs.
         private int WriterWaitMs(WriterSession session)
         {
-            var easer = ActiveEaser(session);
-            if (easer == null || easer.Settled) return WriterReapMs;
-            long remain = session.NextStepTicks - Environment.TickCount64;
-            if (remain < 5) return 5;
-            return remain > GoveeInterpolator.TickMs ? GoveeInterpolator.TickMs : (int)remain;
-        }
-
-        // The easer chasing the session's current desired state, or null
-        // before the first state is taken. (A state's mode is only ever
-        // published when the output runs that mode, and BeginSession
-        // builds the matching easer, so the zones easer is present
-        // exactly when a zones state can arrive.)
-        private static GoveeInterpolator ActiveEaser(WriterSession session)
-        {
-            var current = session.Current;
-            if (current == null) return null;
-            return current.IsZones ? session.ZoneEaser : session.StripEaser;
+            if (session.ColourOwed)
+            {
+                long remain = session.ColourCap.NextSlotTicks - Environment.TickCount64;
+                if (remain < 5) return 5;
+                if (remain < WriterReapMs) return (int)remain;
+            }
+            return WriterReapMs;
         }
 
         // Issues everything currently issuable for the session, then
@@ -706,12 +693,18 @@ namespace Service
         // point of the restructure: no group on the wire is ever older
         // than the plan that produced the previous group plus one write.
         //
-        // Since v1.12.0 the plan input is not the newest target but the
-        // easer's WORKING colours: a taken state aims the easer, the
-        // interpolation tick (below) advances it on its 25 ms clock,
-        // and the planner groups/diffs the in-between colours — so a
-        // target change reaches the lamp as a glide, and only a
-        // scene-cut delta (the easer's snap) reaches it in one step.
+        // Since v1.13.0 the plan input is the newest desired state's
+        // EXACT colours again — the v1.12.0 easer is out of the send
+        // path (see GOVEE_NOTES) — and a colour group issues only when
+        // the rate cap's slot is open (one colour write per 100 ms,
+        // GoveeColourCap). A group that finds the slot closed is not
+        // queued: the pass ends, and the next slot re-plans from
+        // whatever state is newest then, so the cap sheds superseded
+        // intermediate states and nothing stale is ever drained. A
+        // repaint's groups therefore spread across consecutive slots
+        // in planner order — a few hundred ms for a full repaint is
+        // the discipline working, at the rate the lamp was measured
+        // to like.
         //
         // Nothing here waits for a write to complete. When the in-flight
         // budget is exhausted the pass simply ends; the next completion
@@ -736,15 +729,11 @@ namespace Service
                 var fresh = _desired.Take();
                 if (fresh != null)
                 {
+                    // The state IS the plan input (v1.13.0): the colour
+                    // step below plans from its exact colours. (v1.12.0
+                    // aimed an easer here instead; the easer is out of
+                    // the send path — see WriterDrain's header.)
                     session.Current = fresh;
-                    // Aim the mode's easer at the new target (v1.12.0):
-                    // the plan below is computed from its working
-                    // colours, so a fresh target starts (or redirects) a
-                    // glide instead of jumping the lamp straight to it —
-                    // the easer itself snaps any segment whose target
-                    // jumped by a scene-cut delta.
-                    if (fresh.IsZones) session.ZoneEaser?.SetTargets(fresh.SegmentTargets);
-                    else session.StripEaser.SetTargets(new[] { fresh.R, fresh.G, fresh.B });
                 }
 
                 if (session.Cipher != null && now >= session.NextHeartbeatTicks)
@@ -776,26 +765,26 @@ namespace Service
                     continue;
                 }
 
-                // The interpolation tick (v1.12.0): advance the active
-                // easer one step when its clock is due, so the plan
-                // below is computed from the newest in-between colours.
-                // The clock gates it — passes also run on completions
-                // and publishes, and those must not speed the glide up.
-                var easer = ActiveEaser(session);
-                if (easer != null && now >= session.NextStepTicks)
-                {
-                    if (easer.Step()) Interlocked.Increment(ref _interpTicks);
-                    session.NextStepTicks = now + GoveeInterpolator.TickMs;
-                }
-
                 var group = NextColourGroup(session, now, out bool stripPaint, out long paintGeneration);
-                if (group == null) return;
+                if (group == null) { session.ColourOwed = false; return; }
+                session.ColourOwed = true;
+                // The rate cap (v1.13.0): the group issues only on an
+                // open slot. A closed slot ends the pass WITHOUT
+                // consuming anything — the group is re-planned at the
+                // next slot from the newest state, never queued — and
+                // the deferral is counted for the status line.
+                if (!session.ColourCap.IsOpen(now))
+                {
+                    Interlocked.Increment(ref _colourCapped);
+                    return;
+                }
                 var (mask, r, g, b) = group.Value;
                 if (!TryIssue(session, GoveeProtocol.StaticColour(r, g, b, mask), "colour", mask, paintGeneration)) return;
+                session.ColourCap.Consume(Environment.TickCount64);
                 // Committed at issue, not at completion: the planner's
                 // record is "what the lamp was last told". If the write
                 // is later ABANDONED, the reap rolls this commit back
-                // (Uncommit / forgotten paint) and the group is
+                // (Uncommit / unmarked generation) and the group is
                 // resent — the optimistic commit never persists into a
                 // state the lamp isn't in. If the write FAULTS instead,
                 // the session is torn down and the planner discarded
@@ -803,11 +792,7 @@ namespace Service
                 // gap, a frame the stack accepts but the lamp drops.
                 if (stripPaint)
                 {
-                    session.LastPaintSeq = paintGeneration;
-                    session.StripPainted[0] = r;
-                    session.StripPainted[1] = g;
-                    session.StripPainted[2] = b;
-                    session.StripPaintedKnown = true;
+                    session.LastStripGeneration = paintGeneration;
                     // The paint handed the lamp this colour on EVERY
                     // segment (its mask is all-segments), so a zone
                     // planner in the same session records the same —
@@ -831,9 +816,9 @@ namespace Service
         //     where a wedge shows up;
         //   * a colour write's commit is rolled back: zones segments go
         //     back to unknown so the next plan resends them (with the
-        //     easer's current working colour, v1.12.0); a whole-strip
-        //     paint is forgotten so the current working colour
-        //     repaints;
+        //     newest desired state's exact colour, v1.13.0); a
+        //     whole-strip paint's generation is unmarked so the current
+        //     state repaints;
         //   * a one-shot (power/brightness) is re-queued for retry —
         //     losing one would leave the lamp off or dim all session;
         //   * a heartbeat needs nothing: the next beat is due on its
@@ -859,25 +844,25 @@ namespace Service
             {
                 // The descriptor's generation discriminates (see
                 // NextColourGroup): a zone group carries -1, a strip
-                // paint carries its paint sequence number.
+                // paint carries the generation of the state it painted.
                 if (abandoned.Generation < 0)
                 {
                     // Zones: the carried segments go back to unknown,
-                    // so the next plan resends them — with the easer's
-                    // CURRENT working colour (v1.12.0), not the colour
-                    // the abandoned write carried: by the time a wedge
-                    // is reaped the glide has moved on, and the resend
-                    // takes the strip to where it should be now.
+                    // so the next plan resends them — with the newest
+                    // desired state's exact colour (v1.13.0), not the
+                    // colour the abandoned write carried: by the time a
+                    // wedge is reaped the picture has moved on, and the
+                    // resend takes the strip to where it should be now.
                     if (session.Planner != null) session.Planner.Uncommit(abandoned.Mask);
                 }
-                else if (session.LastPaintSeq == abandoned.Generation)
+                else if (session.LastStripGeneration == abandoned.Generation)
                 {
-                    // Strip: forget the colour the lamp was handed;
-                    // the current working colour repaints next pass.
-                    // (A zone planner in the same session also recorded
-                    // the paint — its mask is all-segments — so its
-                    // segments go back to unknown with it.)
-                    session.StripPaintedKnown = false;
+                    // Strip: unmark the painted generation; the current
+                    // state repaints next pass. (A zone planner in the
+                    // same session also recorded the paint — its mask
+                    // is all-segments — so its segments go back to
+                    // unknown with it.)
+                    session.LastStripGeneration = -1;
                     if (session.Planner != null) session.Planner.Uncommit(abandoned.Mask);
                 }
             }
@@ -888,19 +873,21 @@ namespace Service
 
         // The next colour group to write for the session's current
         // desired state, or null when the lamp is already showing it.
-        // Zones: the planner's first group, planned from the easer's
-        // WORKING colours (the rest are re-planned after this one is
-        // issued — see WriterDrain). Whole-strip: the easer's working
-        // colour, painted when it has drifted from the colour the lamp
-        // was last handed by more than the planner's tolerance — or,
-        // once the glide settles, when it differs at all, so the strip
-        // comes to rest showing the target itself rather than a
-        // within-tolerance neighbour of it.
+        // Zones: the planner's first group, planned from the state's
+        // EXACT per-segment colours (the rest are re-planned after this
+        // one is issued — see WriterDrain). Whole-strip: the state's
+        // colour, painted on every fresh publish — a generation the
+        // writer has not painted yet gets painted, exactly; a state
+        // already painted does not repaint until a newer one lands.
+        // That is the fallback's historic resend-per-publish rule
+        // (v1.11.0), restored in v1.13.0 when the easer came out of the
+        // path; the rate cap, not a tolerance gate, is what now keeps
+        // the strip path's send rate at the lamp's measured pace.
         //
         // paintGeneration is the rollback descriptor's generation for
         // the write this group becomes (see GoveeAbandonedWrite): -1
-        // for a zone group (its mask is the descriptor), the paint's
-        // sequence number for a strip paint.
+        // for a zone group (its mask is the descriptor), the painted
+        // state's generation for a strip paint.
         private (ulong Mask, byte R, byte G, byte B)? NextColourGroup(WriterSession session, long nowTicks, out bool stripPaint, out long paintGeneration)
         {
             stripPaint = false;
@@ -911,25 +898,14 @@ namespace Service
             {
                 var planner = session.Planner;
                 if (planner == null) return null;
-                var groups = planner.Plan(session.ZoneEaser.Work, nowTicks);
+                var groups = planner.Plan(current.SegmentTargets, nowTicks);
                 return groups.Length > 0 ? groups[0] : ((ulong Mask, byte R, byte G, byte B)?)null;
             }
-            var work = session.StripEaser.Work;
-            if (session.StripPaintedKnown
-                && !ExceedsTolerance(session.StripPainted, work, GoveeZonePlanner.ColourTolerance)
-                && !(session.StripEaser.Settled && ExceedsTolerance(session.StripPainted, work, 0)))
-                return null;
+            if (current.Generation == session.LastStripGeneration) return null;
             stripPaint = true;
-            paintGeneration = ++session.PaintSeq;
-            return (GoveeProtocol.AllSegmentsMask(_settings.SegmentCount), work[0], work[1], work[2]);
+            paintGeneration = current.Generation;
+            return (GoveeProtocol.AllSegmentsMask(_settings.SegmentCount), current.R, current.G, current.B);
         }
-
-        // Any channel of a differing from b by more than tolerance
-        // (the planner's per-channel test, for the strip's one colour).
-        private static bool ExceedsTolerance(byte[] a, byte[] b, int tolerance) =>
-            Math.Abs(a[0] - b[0]) > tolerance
-            || Math.Abs(a[1] - b[1]) > tolerance
-            || Math.Abs(a[2] - b[2]) > tolerance;
 
         // Hands one frame to the stack WITHOUT waiting for it: reserves
         // a budget slot, applies the pacing floor, encrypts, sets the
