@@ -25,27 +25,35 @@
     "v": 3,
     "rgb": "0D1526101828151D2F18203020253823293D282D422D31482B2F4327293D21253719203214182D0C1128"
   },
-  "esp32": {
+  "govee": {
     "enabled": true,
-    "hosts": ["192.168.1.245", "192.168.1.31"],
-    "framesSent": 1200,
-    "sendErrors": 2,
-    "lastError": "Network is unreachable"
-  },
-  "hyperhdr": {
-    "enabled": false
+    "target": "Govee_H6098*",
+    "deviceName": "Govee_H6098_2A79",
+    "deviceAddress": "E8:6E:82:C6:2A:79",
+    "connected": true,
+    "session": "aes_rc4_psk",
+    "zones": 14,
+    "stateSince": 1735315200000,
+    "framesSent": 4217,
+    "writeErrors": 0,
+    "notifications": 900,
+    "lastError": null,
+    "mode": "ambilight",
+    "manualColor": null
   },
   "outputs": {
     "source": "package",
-    "esp32": {
-      "enabled": true
-    },
-    "hyperhdr": {
-      "enabled": false,
-      "host": "192.168.1.20",
-      "port": 19400,
-      "priority": 150
+    "govee": {
+      "enabled": true,
+      "brightness": 100,
+      "satBoost": 1.4,
+      "subtitleFilter": true,
+      "zoneStart": 11,
+      "zoneFlip": false
     }
   },
-  "configWarnings": ["hyperhdr.port must be an integer 1..65535", "HyperHDR output disabled because of the errors above"]
+  "configWarnings": [
+    "hyperhdr.port must be an integer 1..65535",
+    "HyperHDR output disabled because of the errors above"
+  ]
 }
