@@ -17,12 +17,7 @@ namespace Service
     {
         private Discovery _discovery;
         // Swapped by ApplyOutputs (main thread), read by OnFrame (capture thread).
-        private volatile Esp32Output _esp32;
-        private volatile HyperHdrOutput _hyperHdr;
         private volatile GoveeBleOutput _govee;
-        // What HyperHDR gets: the edges, or the video's full frame (hyperhdr.fullFrame, #74).
-        private HyperHdrFeed _feed;
-        private CaptureBackend _captureMode;
         private OutputConfig _config;   // in effect; main thread only
         // Swapped by set-capture (main thread), read by the capture thread before every frame.
         private volatile CaptureSettings _captureSettings;
@@ -43,7 +38,9 @@ namespace Service
         #region Logging
 
         // Event log: HTTP POST to port 9000 of every discovered host. Only tools/server.py
-        // listens there; requests to ESP32s fail silently.
+        // listens there (Dalton's Mac log receiver is one); requests to hosts that don't
+        // fail silently. Since v1.15.0 discovery exists for this log feed alone — the
+        // ESP32 light output that also used it is gone (see GOVEE_NOTES.md).
         private void SendLog(string eventName, string extra = null)
         {
             var json = $"{{\"event\":\"{eventName}\",\"app\":\"Service\",\"timestamp\":\"{DateTime.UtcNow.ToString("o", CultureInfo.InvariantCulture)}\"" +
@@ -119,13 +116,11 @@ namespace Service
             // The launcher's saved outputs (set-outputs) if there are valid ones, otherwise
             // res/ambilight.json from the package.
             var config = OutputConfig.LoadEffective(Path.Combine(DirectoryInfo.Resource, Config.OutputConfigFile), SavedOutputsPath);
-            _feed = new HyperHdrFeed(image => _hyperHdr?.Offer(image), () => _hyperHdr?.IsConnected == true,
-                () => _capture?.IsPaused == true, (e, d) => SendLog(e, d));
             // The delay saved with set-capture, otherwise this TV model's default.
             _captureSettings = CaptureSettings.Load(ReadModel(), SavedCapturePath);
 
-            // Discovery always runs, whatever the outputs: it finds ESP32s to stream to and
-            // tools/server.py instances to send the event log to. It never blocks capture.
+            // Discovery always runs: it finds tools/server.py instances to send the event
+            // log to (the Mac log receiver). It never blocks capture.
             _discovery = new Discovery(hosts =>
             {
                 Console.WriteLine($"[Discovery] hosts={string.Join(",", hosts)}");
@@ -156,18 +151,12 @@ namespace Service
             var sources = CaptureSources.ForMode(mode,
                 new PpiSource((e, d) => SendLog(e, $"source={CaptureSources.Ppi} {d}"), () => _captureSettings.DelayMs),
                 new VideoPlaneSource(DirectoryInfo.Resource, new CrashGuard(Path.Combine(DirectoryInfo.Data, Config.VideoPlaneGuardFile), _version),
-                    _feed.SinkFor(CaptureSources.VideoPlane, VideoPlaneSource.FrameStaleMs),
+                    null,
                     (e, d) => SendLog(e, $"source={CaptureSources.VideoPlane} {d}")),
                 new ScreenSource(new CrashGuard(Path.Combine(DirectoryInfo.Data, Config.ScreenCaptureGuardFile), _version),
-                    _feed.SinkFor(CaptureSources.Screen, ScreenSource.FrameStaleMs),
+                    null,
                     (e, d) => SendLog(e, $"source={CaptureSources.Screen} {d}")));
             _capture = new CaptureSources(sources, OnFrame, log, 2000, new[] { 1_000, 2_000, 3_000, 5_000, 10_000, 30_000 });
-            // The full frame needs the video plane running while HyperHDR is connected, whatever the
-            // hardware capture does. The screen capture isn't pinned (tested on one model only), but
-            // where it runs anyway (a TV with neither of the others) its pictures are used too.
-            _captureMode = mode;
-            _capture.Pin(CaptureSources.VideoPlane, () => _feed.Wanted);
-            WarnFullFrameWithoutPictures(_config);
             _capture.Start();
 
             // What the captures cost: memory and CPU of the whole process every 30 s.
@@ -219,13 +208,9 @@ namespace Service
         // Reply for the launcher's status panel (StatusPort). Runs on the main thread.
         private string BuildStatusJson()
         {
-            var esp32 = _esp32;
-            var hyperHdr = _hyperHdr;
             var govee = _govee;
             var capture = _capture;
             return StatusJson.Build(w => StatusJson.WriteService(w, _version, capture != null ? (Action<Utf8JsonWriter>)capture.WriteJson : null,
-                esp32 != null ? (Action<Utf8JsonWriter>)esp32.WriteStatus : null,
-                hyperHdr != null ? (Action<Utf8JsonWriter>)(w => hyperHdr.WriteStatus(w, _feed.WriteJson)) : null,
                 govee != null ? (Action<Utf8JsonWriter>)govee.WriteStatus : null,
                 _config, _captureSettings));
         }
@@ -235,11 +220,7 @@ namespace Service
         // read of each field.
         private void OnFrame(EdgeFrame frame)
         {
-            _esp32?.Send(frame);        // UDP, non-blocking
             _govee?.Offer(frame);       // BLE: a mailbox, written on its own thread
-            // HyperHDR: these edges or the full frame (HyperHdrFeed); a mailbox, sent on its thread.
-            // Called under FrameArbiter's lock, so Chosen is this frame's source (null for black).
-            if (_hyperHdr != null) _feed.OnEdges(frame, _capture?.Chosen);
         }
 
         #endregion
@@ -256,42 +237,22 @@ namespace Service
         {
             Action<string, string> log = (e, d) => SendLog(e, d);
 
-            if (next.Esp32Enabled && _esp32 == null) _esp32 = new Esp32Output(_discovery, log);
-            else if (!next.Esp32Enabled && _esp32 != null)
-            {
-                var old = _esp32;
-                _esp32 = null;
-                old.Dispose();   // instant; a frame being sent right now is dropped
-            }
-
-            var oldHyperHdr = _hyperHdr;
-            if (!(next.HyperHdr.Enabled && oldHyperHdr != null && oldHyperHdr.Settings.SameAs(next.HyperHdr)))
-            {
-                // Google.FlatBuffers is loaded only when HyperHdrProtocol is first used, on the
-                // HyperHDR sender thread — so only once HyperHDR is enabled.
-                HyperHdrOutput started = null;
-                if (next.HyperHdr.Enabled)
-                {
-                    started = new HyperHdrOutput(next.HyperHdr, log);
-                    started.Start();
-                }
-                _hyperHdr = started;
-                // Closing the socket releases our priority in HyperHDR. Dispose waits for the
-                // sender thread (up to a connect timeout), so not on the main thread: the
-                // command's reply must not wait for it.
-                if (oldHyperHdr != null)
-                {
-                    Task.Run(() =>
-                    {
-                        try { oldHyperHdr.Dispose(); }
-                        catch (Exception ex) { SendLog("HyperHdrStopError", ex.Message); }
-                    });
-                }
-            }
-
             var oldGovee = _govee;
-            if (!(next.Govee.Enabled && oldGovee != null && oldGovee.Settings.SameAs(next.Govee)))
+            if (next.Govee.Enabled && oldGovee != null && oldGovee.Settings.SameAs(next.Govee))
             {
+                // Unchanged: the running output (and its session) is kept as it is.
+            }
+            else if (next.Govee.Enabled && oldGovee != null && oldGovee.Settings.SameLiveAs(next.Govee))
+            {
+                // Only live-appliable panel values changed (brightness / satBoost /
+                // subtitleFilter): hand them to the running output — no reconnect.
+                oldGovee.UpdateLiveSettings(next.Govee);
+            }
+            else
+            {
+                // Enabled, the zone layout or an identity key changed (or the output is
+                // starting / stopping): (re)start the output. A restart drops and
+                // reopens the BLE session, so the lamp reconnects over a few seconds.
                 GoveeBleOutput started = null;
                 if (next.Govee.Enabled)
                 {
@@ -312,19 +273,18 @@ namespace Service
             }
 
             _config = next;
-            _feed.FullFrame = next.HyperHdr.Enabled && next.HyperHdr.FullFrame;
-            if (_capture != null) WarnFullFrameWithoutPictures(next);
-            var hyperHdr = _hyperHdr;
             var govee = _govee;
-            SendLog("Config", $"source={(next.Source == OutputSource.Saved ? "saved" : "package")} esp32={next.Esp32Enabled} hyperhdr={(hyperHdr != null ? hyperHdr.Endpoint : "off")} govee={(govee != null ? govee.Target : "off")}");
+            SendLog("Config", $"source={(next.Source == OutputSource.Saved ? "saved" : "package")} govee={(govee != null ? govee.Target : "off")}");
             foreach (var warning in next.Warnings) SendLog("ConfigWarning", warning);
         }
 
-        // captureBackend "ppi" runs no software capture, so there are no pictures for the full frame.
-        private void WarnFullFrameWithoutPictures(OutputConfig config)
+        // set-govee: the runtime mode of the running output. Modes are never saved; a
+        // restart of the output (settings change, service restart) returns to ambilight.
+        void ICommandTarget.SetGoveeMode(GoveeModeRequest mode)
         {
-            if (config.HyperHdr.Enabled && config.HyperHdr.FullFrame && _captureMode == CaptureBackend.Ppi)
-                SendLog("ConfigWarning", "hyperhdr.fullFrame needs a software capture, and captureBackend ppi runs none: HyperHDR gets the edges");
+            var govee = _govee ?? throw new InvalidOperationException("the Govee output is off");
+            govee.SetMode(mode);
+            SendLog("GoveeMode", mode.Mode == GoveeMode.Manual ? $"mode=manual color={mode.ColorHex}" : $"mode={mode.Mode}");
         }
 
         OutputConfig ICommandTarget.Outputs => _config;
@@ -381,10 +341,9 @@ namespace Service
             {
                 // The service is already running (it starts with the TV, or this launch just
                 // created it). Refresh everything instead of waiting for scheduled retries:
-                // probe for hosts (e.g. a new controller or server.py), reconnect HyperHDR, and
+                // probe for log hosts, reconnect the Govee output, and
                 // re-initialise capture so it re-reads the hardware condition. Also ends a pause.
                 _discovery?.TriggerNow();
-                _hyperHdr?.ReconnectNow();
                 _govee?.ReconnectNow();
                 _capture?.Restart();
             }
@@ -395,9 +354,7 @@ namespace Service
             _resources?.Dispose();
             _capture?.Dispose();
             _statusPort?.Dispose();
-            _hyperHdr?.Dispose();
             _govee?.Dispose();
-            _esp32?.Dispose();
             _discovery?.Dispose();
             base.OnTerminate();
         }
