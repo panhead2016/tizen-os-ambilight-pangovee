@@ -48,18 +48,25 @@ namespace Service
         // 30 s so a stall is visible in the log timeline, not only in the
         // thread list.
         //
-        // The bound itself is 6 s since v1.8.1, doubled from 3 s as a
-        // measured experiment: v1.7.1/v1.8.0 dropped about one write a
-        // minute at the 3 s bound, and it was never known whether those
-        // writes were lost or merely late. 6 s is still below the
-        // watchdog's 10 s stall threshold and the lamp's ~10–11 s
-        // quiet-link patience, so a truly dead write still unwedges before
-        // either fires; if the stack completes the stalled population at
-        // 3–6 s, the drops become invisible hiccups instead. The
-        // GoveeSlowWrite telemetry below (a completed write slower than
-        // SlowWriteLogMs is logged with its latency and packet kind) makes
-        // the retest a latency measurement rather than another guess.
-        private const int WriteTimeoutMs = 6000;
+        // The bound was 6 s in v1.8.1, doubled from 3 s as a measured
+        // experiment: v1.7.1/v1.8.0 dropped about one write a minute at
+        // the 3 s bound, and it was never known whether those writes
+        // were lost or merely late. The v1.8.1 retest falsified the
+        // "merely late" hypothesis — across the whole session the
+        // GoveeSlowWrite telemetry logged ZERO completions in the 1–6 s
+        // window before a write finally failed at the 6 s bound. On
+        // this stack a write completes in milliseconds or never; there
+        // is no late-completion population to wait for. So since
+        // v1.8.2 the bound is 1.5 s: far above any observed healthy
+        // completion (the 1 s slow-write threshold has still never
+        // logged a completion), so false positives are not a realistic
+        // risk, and a doomed write now freezes the session for 1.5 s
+        // instead of 3 s (v1.8.0) or 6 s (v1.8.1 — Dalton felt that one
+        // as "terrible lag": the worker sat blocked the full 6 s while
+        // no colour frames flowed). The telemetry stays at its 1 s
+        // threshold, so with the 1.5 s bound it would also catch any
+        // 1–1.5 s completion if one ever existed.
+        private const int WriteTimeoutMs = 1500;
         private const int SlowWriteLogMs = 1000;
         private const int WatchdogIntervalMs = 1000;
         private const int StatusLogIntervalMs = 30000;
@@ -427,7 +434,7 @@ namespace Service
                 // unbounded GetResult() pattern that wedged WritePacket.
                 // It shares WriteTimeoutMs and the slow-write telemetry.
                 long subscribeStart = Environment.TickCount64;
-                if (!GoveeTaskWait.Result(client.WriteValueAsync(cccd), WriteTimeoutMs, _cts.Token, "enabling Govee notifications"))
+                if (!GoveeTaskWait.Result(client.WriteValueAsync(cccd), WriteTimeoutMs, _cts.Token, "enabling Govee notifications (subscribe)"))
                     throw new InvalidOperationException("enabling Govee notifications returned false");
                 long subscribeMs = Environment.TickCount64 - subscribeStart;
                 if (subscribeMs > SlowWriteLogMs)
@@ -827,11 +834,15 @@ namespace Service
             // not completed within WriteTimeoutMs is a failed write: the
             // exception routes through the worker's Drop/reconnect, the
             // abandoned task belongs to a client being torn down anyway,
-            // and the watchdog backstops anything this still misses.
+            // and the watchdog backstops anything this still misses. The
+            // timeout names the packet kind (v1.8.2, the same
+            // classification the slow-write telemetry uses) so the
+            // GoveeDisconnected line says WHICH packet died — heartbeat,
+            // colour or everything alike decides the next fix.
             long writeStart = Environment.TickCount64;
             try
             {
-                if (!GoveeTaskWait.Result(client.WriteValueAsync(write), WriteTimeoutMs, _cts.Token, "GATT write"))
+                if (!GoveeTaskWait.Result(client.WriteValueAsync(write), WriteTimeoutMs, _cts.Token, Invariant($"GATT write ({kind})")))
                     throw new InvalidOperationException("GATT write returned false");
             }
             finally
@@ -839,11 +850,13 @@ namespace Service
                 _lastWriteTicks = Environment.TickCount64;
             }
             // Slow-write telemetry (v1.8.1): a write that completes but
-            // took over a second is the stack struggling — the population
-            // the old 3 s bound used to declare dead at ~1/minute. Logging
-            // the completion latency (and the packet kind) turns the
-            // timeout question into a measurement: completions landing at
-            // 3–6 s prove those writes were late, not lost.
+            // took over a second is the stack struggling. Logging the
+            // completion latency (and the packet kind) turned the timeout
+            // question into a measurement — and the measurement came back
+            // empty (see WriteTimeoutMs above): no completion has ever
+            // landed over the 1 s threshold. The telemetry stays; with
+            // the 1.5 s bound it would now catch a 1–1.5 s completion if
+            // one ever existed.
             long writeMs = Environment.TickCount64 - writeStart;
             if (writeMs > SlowWriteLogMs)
                 _log("GoveeSlowWrite", Invariant($"latencyMs={writeMs} kind={kind}"));
