@@ -83,6 +83,7 @@
       "commandKey": { "value": "command", "description": "Command of a `command` request." },
       "outputsKey": { "value": "outputs", "description": "ServiceOutputs JSON of a `set-outputs` command." },
       "captureKey": { "value": "capture", "description": "ServiceCaptureSettings JSON of a `set-capture` command." },
+      "goveeKey": { "value": "govee", "description": "ServiceGoveeMode JSON of a `set-govee` command." },
       "idKey": { "value": "id", "description": "Optional request id of a `command` request, echoed in its reply." },
       "statusKey": { "value": "status", "description": "Reply value with the ServiceStatus JSON." },
       "resultKey": { "value": "result", "description": "Reply value with the ServiceCommandResult JSON." }
