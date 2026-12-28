@@ -233,12 +233,17 @@ namespace Service
         public static void WriteService(Utf8JsonWriter w, string version, CaptureStatus capture,
             Action<Utf8JsonWriter> esp32, Action<Utf8JsonWriter> hyperHdr, OutputConfig outputs,
             CaptureSettings captureSettings = null) =>
-            WriteService(w, version, (Action<Utf8JsonWriter>)capture.WriteJson, esp32, hyperHdr, outputs, captureSettings);
+            WriteService(w, version, (Action<Utf8JsonWriter>)capture.WriteJson, esp32, hyperHdr, null, outputs, captureSettings);
+
+        public static void WriteService(Utf8JsonWriter w, string version, Action<Utf8JsonWriter> capture,
+            Action<Utf8JsonWriter> esp32, Action<Utf8JsonWriter> hyperHdr, OutputConfig outputs,
+            CaptureSettings captureSettings = null) =>
+            WriteService(w, version, capture, esp32, hyperHdr, null, outputs, captureSettings);
 
         // capture writes the "capture" object (CaptureSources.WriteJson); null: capture isn't set
         // up yet, written as waiting.
         public static void WriteService(Utf8JsonWriter w, string version, Action<Utf8JsonWriter> capture,
-            Action<Utf8JsonWriter> esp32, Action<Utf8JsonWriter> hyperHdr, OutputConfig outputs,
+            Action<Utf8JsonWriter> esp32, Action<Utf8JsonWriter> hyperHdr, Action<Utf8JsonWriter> govee, OutputConfig outputs,
             CaptureSettings captureSettings = null)
         {
             w.WriteStartObject();
@@ -254,6 +259,8 @@ namespace Service
             WriteOutput(w, esp32);
             w.WritePropertyName("hyperhdr");
             WriteOutput(w, hyperHdr);
+            w.WritePropertyName("govee");
+            WriteOutput(w, govee);
             w.WritePropertyName("outputs");
             outputs.WriteJson(w);
             w.WriteStartArray("configWarnings");
