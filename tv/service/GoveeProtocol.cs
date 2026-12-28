@@ -87,6 +87,26 @@ namespace Service
             return Finish(frame);
         }
 
+        // One message carrying the colours of four neighbouring segments
+        // (33 05 15 04, page counted from 1). Taken from
+        // theoryofchao/govee-tv-backlight-sync (MIT, made for the H2A41);
+        // not yet confirmed on the H6098.
+        public const int SegmentsPerPage = 4;
+
+        public static byte[] PaintPage(byte[] rgb, int page)
+        {
+            var frame = new byte[FrameSize];
+            frame[0] = 0x33;
+            frame[1] = 0x05;
+            frame[2] = 0x15;
+            frame[3] = 0x04;
+            frame[4] = (byte)(page + 1);
+            int start = page * SegmentsPerPage * 3;
+            int length = Math.Min(SegmentsPerPage * 3, rgb.Length - start);
+            Array.Copy(rgb, start, frame, 5, length);
+            return Finish(frame);
+        }
+
         public static ulong AllSegmentsMask(int segmentCount)
         {
             if (segmentCount < 1 || segmentCount > MaxSegmentsInColourMask)
