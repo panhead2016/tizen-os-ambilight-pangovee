@@ -4,44 +4,78 @@
   "title": "ServiceCommandRequest",
   "description": "Command the UI sends to the service's local message port `ambilight.status`, with `ambilight.ui` as the reply port. A bundle of string key/values. The service replies with ServiceCommandReply.",
   "oneOf": [
-    { "$ref": "#/$defs/ServiceSimpleCommandRequest" },
-    { "$ref": "#/$defs/ServiceSetOutputsRequest" },
-    { "$ref": "#/$defs/ServiceSetCaptureRequest" }
+    {
+      "$ref": "#/$defs/ServiceSimpleCommandRequest"
+    },
+    {
+      "$ref": "#/$defs/ServiceSetOutputsRequest"
+    },
+    {
+      "$ref": "#/$defs/ServiceSetCaptureRequest"
+    },
+    {
+      "$ref": "#/$defs/ServiceSetGoveeRequest"
+    }
   ],
   "$defs": {
     "ServiceCommand": {
       "title": "ServiceCommand",
-      "enum": ["pause", "resume", "rediscover"],
-      "description": "Commands without arguments. `pause`: stop capture (state `paused`) until `resume`. `resume`: restart capture after `pause`. `rediscover`: probe for controllers now."
+      "enum": [
+        "pause",
+        "resume",
+        "rediscover"
+      ],
+      "description": "Commands without arguments. `pause`: stop capture (state `paused`) until `resume`. `resume`: restart capture after `pause`. `rediscover`: probe for log hosts now."
     },
     "ServiceSimpleCommandRequest": {
       "title": "ServiceSimpleCommandRequest",
       "description": "A command without arguments.",
       "type": "object",
       "additionalProperties": false,
-      "required": ["request", "command"],
+      "required": [
+        "request",
+        "command"
+      ],
       "properties": {
-        "request": { "const": "command" },
-        "command": { "$ref": "#/$defs/ServiceCommand" },
-        "id": { "$ref": "#/$defs/commandId" }
+        "request": {
+          "const": "command"
+        },
+        "command": {
+          "$ref": "#/$defs/ServiceCommand"
+        },
+        "id": {
+          "$ref": "#/$defs/commandId"
+        }
       }
     },
     "ServiceSetOutputsRequest": {
       "title": "ServiceSetOutputsRequest",
-      "description": "`set-outputs`: turn the ESP32 and HyperHDR outputs on or off and set the HyperHDR target, live, and save that for the next start.",
+      "description": "`set-outputs`: set the Govee panel settings, live where the output allows it, and save them for the next start.",
       "type": "object",
       "additionalProperties": false,
-      "required": ["request", "command", "outputs"],
+      "required": [
+        "request",
+        "command",
+        "outputs"
+      ],
       "properties": {
-        "request": { "const": "command" },
-        "command": { "const": "set-outputs" },
+        "request": {
+          "const": "command"
+        },
+        "command": {
+          "const": "set-outputs"
+        },
         "outputs": {
           "type": "string",
           "contentMediaType": "application/json",
-          "contentSchema": { "$ref": "outputs.schema.json" },
+          "contentSchema": {
+            "$ref": "outputs.schema.json"
+          },
           "description": "ServiceOutputs as a JSON string."
         },
-        "id": { "$ref": "#/$defs/commandId" }
+        "id": {
+          "$ref": "#/$defs/commandId"
+        }
       }
     },
     "ServiceSetCaptureRequest": {
@@ -49,23 +83,65 @@
       "description": "`set-capture`: set the capture delay, live, and save it for the next start.",
       "type": "object",
       "additionalProperties": false,
-      "required": ["request", "command", "capture"],
+      "required": [
+        "request",
+        "command",
+        "capture"
+      ],
       "properties": {
-        "request": { "const": "command" },
-        "command": { "const": "set-capture" },
+        "request": {
+          "const": "command"
+        },
+        "command": {
+          "const": "set-capture"
+        },
         "capture": {
           "type": "string",
           "contentMediaType": "application/json",
-          "contentSchema": { "$ref": "capture.schema.json" },
+          "contentSchema": {
+            "$ref": "capture.schema.json"
+          },
           "description": "ServiceCaptureSettings as a JSON string."
         },
-        "id": { "$ref": "#/$defs/commandId" }
+        "id": {
+          "$ref": "#/$defs/commandId"
+        }
       }
     },
     "commandId": {
       "type": "string",
       "maxLength": 64,
       "description": "Optional request id, chosen by the UI; the service echoes it as `id` in the reply, so a late reply can't be taken for the answer to another command. Without it the reply has no `id` (older UIs). A longer id is answered with ok: false and no `id`, without running the command."
+    },
+    "ServiceSetGoveeRequest": {
+      "title": "ServiceSetGoveeRequest",
+      "description": "`set-govee`: switch the Govee output's runtime mode (ambilight / manual colour / calibration pattern). Runtime-only: never saved.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "request",
+        "command",
+        "govee"
+      ],
+      "properties": {
+        "request": {
+          "const": "command"
+        },
+        "command": {
+          "const": "set-govee"
+        },
+        "govee": {
+          "type": "string",
+          "contentMediaType": "application/json",
+          "contentSchema": {
+            "$ref": "govee.schema.json"
+          },
+          "description": "ServiceGoveeMode as a JSON string."
+        },
+        "id": {
+          "$ref": "#/$defs/commandId"
+        }
+      }
     }
   }
 }
