@@ -1347,6 +1347,11 @@ export interface GoveeOutputEnabled {
   /** The GATT connection is open and the control characteristic was resolved. */
   connected: boolean
   /**
+   * The BLE session in effect: none (plaintext frames) or aes_rc4_psk (the encrypted session the
+   * Govee Home app uses, negotiated per connection).
+   */
+  session: 'none' | 'aes_rc4_psk'
+  /**
    * Colour frames written since the output started. GATT writes are without response: written, not
    * necessarily applied.
    *
