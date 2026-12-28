@@ -2319,3 +2319,174 @@ the service), log receiver running, the sweeping-colour test
 video — then judge the tracking by eye against point 1 above,
 with the abandon count and the disconnect count from the log
 behind it; the gate after that remains the movie-length watch.
+
+## v1.13.0 send less, send exact (2026-12-28)
+
+v1.12.1's retest produced the cleanest split verdict of the project,
+and it acquits almost everything: Dalton's video showed the strip
+faint, smeared, barely tracking the fast rotating gradient — and his
+follow-up static test answered the obvious question: **"yeah color
+looks great on solids."** The lamp displays perfectly when the
+stream settles. The log agrees there was nothing left to blame on
+the connection: the v1.12.1 session had **zero `GoveeDisconnected`**,
+~32 writes/s sustained, writeAvgMs 7–8, the lamp acking at 12–16 ms.
+Lamp, protocol, encrypted session, brightness: all acquitted. The
+disease is specifically our fast-content stream — and the cure is
+the opposite of the direction the last three builds pushed.
+
+### The rate history (every build, one table)
+
+| Build | Colour send profile | Dalton's verdict |
+| --- | --- | --- |
+| v1.7.1 | whole-strip, ~7.5 writes/s | "followed the picture" |
+| v1.8.0 | zones, delta-only, sparse | "working great" |
+| v1.12.0 | 10–24 writes/s + easer intermediates | bright, but "literally so off sync" |
+| v1.12.1 | ~32 writes/s + easer intermediates + ~3× resend traffic | dim, smeared, barely tracking; solids perfect |
+
+The two rates Dalton ever praised are the two slowest. Every build
+since v1.11.0 pushed the rate up — writer re-plans, interpolation
+ticks, a shorter abandon bound buying more resends — and every step
+up read worse on fast content, while statics stayed perfect
+throughout. The lamp is a device that wants to be told a colour and
+left alone with it briefly; flood it and it smears.
+
+### The easer was the wrong direction for this lamp — plainly
+
+Interpolation is removed from the send path, for two compounding
+reasons. First, the flood: the glide's whole value proposition is
+MORE writes (an in-between colour every 25 ms per moving segment),
+and more writes is precisely what this lamp punishes. Second, the
+chord problem: the easer eases per-channel in RGB space, so a
+segment travelling from one saturated hue to another passes through
+the desaturated chord between them — greyish, dimmed intermediates
+that are nobody's target colour. At the send rates the glide needs,
+the strip spends most of a fast transition LIVING in those in-between
+states instead of flashing through them: mud, rendered faithfully,
+at 40 frames a second. On a lamp that displays a settled exact
+colour perfectly, the right stream is fewer, exact colours — the
+capture's own — at a pace it can land. `GoveeInterpolator` is NOT
+deleted (the project's nothing-deleted convention): it stays in
+`GoveeWriter.cs`, commented as retained-but-unwired with the reason,
+and its test suite stays with it, pinning arithmetic that is proven
+if a future lamp ever wants it. Nothing in the send path consults it.
+
+### The build
+
+1. **Exact planning restored.** The writer plans from the newest
+   desired state's exact colours, as in v1.11.0: zones plan from
+   `Current.SegmentTargets` (planner tolerance 5 and grouping
+   unchanged); the whole-strip fallback paints on every fresh
+   publish (the generation rule — a state whose generation differs
+   from the last painted one is painted, exactly; an abandoned paint
+   unmarks the generation so the current state repaints). The
+   v1.12.0 strip refinements that existed to serve the easer
+   (tolerance-gated working-colour paints, the settle-exact paint,
+   the paint sequence numbers) go with it.
+2. **The cap: `GoveeColourCap`** (new, pure, in `GoveeWriter.cs`).
+   One colour slot per **100 ms — 10 colour writes/second, total**
+   across zone groups and strip paints. The gate is a single
+   deadline, not a token bucket: the writer peeks (`IsOpen`) when a
+   group is planned and ready; on a successful issue it consumes the
+   slot (`Consume`), and the next opens 100 ms after that issue.
+   Asking never consumes, so a colour write that fails to issue
+   because the in-flight budget was busy (a heartbeat in flight)
+   does not waste the slot; and slots are never banked — after a
+   quiet stretch the gate is simply open, with no catch-up burst.
+   **Coalescing is the mailbox's, as always:** a group that finds
+   the slot closed is not queued — the drain pass ends, and the
+   next slot re-plans from whatever state is newest then, so the
+   cap sheds superseded intermediate states and nothing stale is
+   ever drained. A repaint's dirty groups spread across
+   consecutive slots in planner order (planner order is segment
+   order; re-planning between slots only shrinks the dirty set as
+   commits land), so a full repaint takes a few hundred ms — that
+   is the discipline working, at the lamp's measured pace.
+   `WriterWaitMs` wakes the writer for the slot when a colour write
+   is owed, so slots land on time rather than a reap-cadence late.
+3. **The 10/s justification.** The capture source produces ~7 new
+   frames a second; no colour write can carry information newer
+   than that. The praised rates are ~7.5/s (v1.7.1) and v1.8.0's
+   sparse delta stream (a handful per second in motion, near-zero
+   settled). 10/s sits just above the source rate and both praised
+   rates — high enough that a frame's groups are never the
+   bottleneck for long, low enough to stay in the regime the lamp
+   was measured to like — with the slot headroom a multi-group
+   repaint needs to spread without stalling the next frame's first
+   group for long.
+4. **Exemptions.** The heartbeat (fixed 2 s) and the connect
+   one-shots (power, brightness) are session upkeep and never wait
+   for a slot; the 25 ms pacing floor still spaces them, as it
+   spaces everything. **The 5 s full refresh rides the cap** like
+   any other colour write, and takes no exemption: a refresh cycle
+   plans 1–6 groups against the 50 slots the same 5 s contains, so
+   even under continuous motion its first group issues at the
+   first open slot after the refresh falls due, and the differing
+   segments it exists to repair are planned as ordinary colour
+   work in the same passes anyway. Starving it would require the
+   cap to be saturated for a full 5 s AND the refresh's segments
+   to never differ — in which case they are already showing the
+   right colour.
+5. **Telemetry.** `GoveeStatus` replaces `interp=` with
+   **`capped=N`**: drain passes in the interval that found a colour
+   group ready to send but the slot closed (drained from a counter
+   like the write stats). During fast motion it should read in the
+   hundreds per 30 s — the cap visibly shedding superseded states —
+   against `writes=` capped at ~300 per 30 s (10/s); settled, it
+   reads 0 and writes idle at the heartbeat/refresh trickle. The
+   status JSON is unchanged.
+6. **Unchanged:** the abandon bound (200 ms), the cluster guard,
+   the traffic watchdog, zone mapping / tolerance 5 / grouping,
+   the encrypted session, the honest-status UI, the connect-time
+   ritual and its 1500 ms bound.
+
+### Tests
+
+`GoveeWriterTests.cs` gains the cap suite (8 checks): the slot is
+100 ms; a fresh gate is open (a session's first colour write is
+immediate); asking does not consume; an issue closes the gate until
+exactly one slot after it; slots chain from each issue rather than
+a fixed grid; and an idle gate banks nothing (the post-idle issue
+opens a normal slot — no burst). The interpolator suite stays,
+re-framed in its comments as pinning retained code. Local
+validation before pushing: API6 check build 0 warnings / 0 errors
+(warnaserror); full test suite ALL TESTS PASSED; protocol check
+clean; sync-versions `--check` clean.
+
+### What the retest should show
+
+Install v1.13.0 (restarts the service), log receiver running, the
+fast rotating-gradient test video, then a static scene:
+
+1. **Exact colours, at the lamp's pace.** The strip updates
+   ~7–10 times a second in the capture's own saturated colours —
+   no smear, no dim in-between mud, no patches sitting a
+   quarter-rainbow behind. It will not glide (the glide is what
+   was removed); it should step CLEANLY, the way v1.8.0 did, at up
+   to the source's own frame rate.
+2. **Solids unchanged-perfect** — the static test that acquitted
+   the lamp should look exactly as it did.
+3. **The log behind it:** `GoveeDisconnected` stays at zero;
+   `writes=` never exceeds ~300 per 30 s status interval;
+   `capped=` in the hundreds during the gradient (the cap shedding
+   superseded states) and 0 once settled; `abandons=` stays ≈1 per
+   300–900 writes and invisible.
+4. **The long watch remains the gate** (Dalton's "perfect" bar):
+   a movie-length session tracking throughout, at this rate, with
+   a log whose only blemishes are isolated `GoveeWriteAbandoned`
+   lines.
+
+Shipped: pushed as six content commits ending at `bf7f631b`
+(package.json "release: v1.13.0" at `65350946`), then this
+section's notes commit; `GoveeBleOutput.cs` (84,998 bytes),
+`GoveeWriter.cs` (26,500 bytes) and `GoveeWriterTests.cs`
+(19,456 bytes) verified byte-exact on read-back. Build run
+https://github.com/panhead2016/tizen-os-ambilight-pangovee/actions/runs/52269182092
+— conclusion **success**. Default `tv-package` artifact:
+`ambilight-tv-v1.13.0.wgt`, 299,229 bytes, SHA-256
+`09c13bd6e1bdb1534ad7fbebbcf706db9b917b3bb6fa9664032b9b2fd83eefca`
+(matched the artifact's own SHA256SUMS-tv.txt), saved to the goal's
+`files/` folder. Next step is Dalton's: install v1.13.0 (restarts
+the service), log receiver running, the rotating-gradient test
+video plus the solids check — then judge the tracking by eye
+against points 1–2 above, with `capped=`, the write rate and the
+disconnect count from the log behind it.
