@@ -407,14 +407,14 @@ namespace Service
 
         // The status of a TV without the hardware capture, the video plane running, for the
         // contract check (status.sources.json).
-        private static string SourcesStatusSample(Action<Utf8JsonWriter> esp32, OutputConfig outputs)
+        private static string SourcesStatusSample(Action<Utf8JsonWriter> govee, OutputConfig outputs)
         {
             var noPpi = new FakeSource(CaptureSources.Ppi, 1500, Solid(100), CaptureFailure.Symbols);
             var plane = new FakeSource(CaptureSources.VideoPlane, 1000, Solid(200));
             using var sources = Sources(new Sink(), (noPpi, 0), (plane, 0));
             sources.Start();
             WaitFor(() => sources.Chosen == CaptureSources.VideoPlane);
-            return StatusJson.Build(w => StatusJson.WriteService(w, "1.5.0", (Action<Utf8JsonWriter>)sources.WriteJson, esp32, null, outputs));
+            return StatusJson.Build(w => StatusJson.WriteService(w, "1.5.0", (Action<Utf8JsonWriter>)sources.WriteJson, govee, outputs));
         }
 
         // ---------------------------------------------------------------- ProcessStats
