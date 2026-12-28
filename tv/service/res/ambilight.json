@@ -33,6 +33,7 @@
     "namePrefix": "Govee_H6098",  // advertised BLE name prefix the scan looks for
     "address": "",                // BLE address ("AA:BB:CC:DD:EE:FF"); set it to skip the scan
     "brightness": 100,            // 0–100, sent once per connection as the master brightness
-    "segmentCount": 14            // segments the colour mask covers; 14 is the H6097/H6099 family value — UNVERIFIED for H6098
+    "segmentCount": 14,           // segments the colour mask covers; 14 confirmed for the H6098 (govee-ble-local profile + the 2026-12-28 hardware session)
+    "encryption": "aes_rc4_psk"   // the encrypted session the Govee Home app runs; this lamp ignores plaintext. "none" restores the plaintext path
   }
 }
