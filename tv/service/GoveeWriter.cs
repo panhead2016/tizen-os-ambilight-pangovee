@@ -519,7 +519,7 @@ namespace Service
         // carry; at the same rate, each tick's plan issues at the pacing
         // rate and the next tick re-plans from the newest working colour.
         public const int TickMs = 25;
-        public const int SnapDelta = 96;
+        public const int SnapDelta = 0;
 
         private readonly int _channelsPerSegment;
         private readonly byte[] _work;

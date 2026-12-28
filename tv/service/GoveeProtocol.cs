@@ -24,7 +24,6 @@ namespace Service
 
         public const int FrameSize = 20;
         public const int MaxSegmentsInColourMask = 56;   // seven mask bytes in a static-colour frame
-        public const int SegmentsPerPaintPage = 4;       // segments carried by one paint frame
 
         // protocol/blocks/standard_commands.ksy:40-42 (power/brightness/multi opcodes)
         // and :67-82, :136-172 (multi/static/colour layout and segment mask).
@@ -88,44 +87,23 @@ namespace Service
             return Finish(frame);
         }
 
-        // The "paint" frame (v1.14.0): multi sub-command 0x15, sub-op 4 —
-        // ONE frame carrying up to SegmentsPerPaintPage segments' exact
-        // colours, addressed by page. Page p (0-based) covers strip
-        // segments 4p..4p+3 of the per-segment array (the same array, in
-        // strip order, that the masked planner's targets use); the frame
-        // carries the page number 1-based. The last page of a 14-segment
-        // strip carries 2 segments; the bytes past its colours stay zero.
-        //
-        // Layout from theoryofchao/govee-tv-backlight-sync (MIT;
-        // src/local/glowsync/Protocol.java, paint()): 33 05 15 04
-        // <page+1>, then the page's RGB triples from byte 5, zero
-        // padding, XOR checksum — the same envelope as every frame here.
-        // Their findings.md (measured on an H2A41, the TV Backlight 3's
-        // control box) reports one paint command per four segments
-        // updates the whole strip in 4 messages — "sending one colour at
-        // a time was slower" — with the TV app sustaining 14.4 updates/s
-        // (15/s setting) and 19.4 updates/s (30/s setting), strip
-        // replies ~0.06 s, and a TV-side test connection held 206 s
-        // without a drop. Whether the H6098's firmware accepts sub-op 4
-        // is the open question v1.14.0's hardware test answers; the
-        // masked static-colour frames above remain the fallback.
-        //
-        // segmentRgb is the page's slice of the per-segment target
-        // array: 1..SegmentsPerPaintPage segments, 3 bytes each.
-        public static byte[] PaintPage(int page, byte[] segmentRgb)
+        // One message carrying the colours of four neighbouring segments
+        // (33 05 15 04, page counted from 1). Taken from
+        // theoryofchao/govee-tv-backlight-sync (MIT, made for the H2A41);
+        // not yet confirmed on the H6098.
+        public const int SegmentsPerPage = 4;
+
+        public static byte[] PaintPage(byte[] rgb, int page)
         {
-            if (page < 0) throw new ArgumentOutOfRangeException(nameof(page));
-            if (segmentRgb == null || segmentRgb.Length == 0 || segmentRgb.Length % 3 != 0
-                || segmentRgb.Length > SegmentsPerPaintPage * 3)
-                throw new ArgumentException(
-                    $"expected 1..{SegmentsPerPaintPage} segments (3 bytes each)", nameof(segmentRgb));
             var frame = new byte[FrameSize];
-            frame[0] = 0x33;   // command prefix
-            frame[1] = 0x05;   // multi
-            frame[2] = 0x15;   // multi sub-command: static family
-            frame[3] = 0x04;   // static sub-op: paint (per-segment colours, paged)
+            frame[0] = 0x33;
+            frame[1] = 0x05;
+            frame[2] = 0x15;
+            frame[3] = 0x04;
             frame[4] = (byte)(page + 1);
-            Array.Copy(segmentRgb, 0, frame, 5, segmentRgb.Length);
+            int start = page * SegmentsPerPage * 3;
+            int length = Math.Min(SegmentsPerPage * 3, rgb.Length - start);
+            Array.Copy(rgb, start, frame, 5, length);
             return Finish(frame);
         }
 
