@@ -333,9 +333,21 @@ namespace Service
         // parameter — it is config precisely so it can be corrected.
         public int SegmentCount { get; internal set; } = 14;
 
+        // The BLE session type: "none" (plaintext frames, the v1.6.x path) or
+        // "aes_rc4_psk" (the encrypted session the Govee Home app runs —
+        // GoveeCrypto). Dalton's H6098 selects the encrypted session from its
+        // advertisement and silently ignores plaintext centrals, so the baked
+        // config names it explicitly; an unknown value is a config error,
+        // never a silent plaintext fallback (see GOVEE_NOTES.md).
+        public const string EncryptionNone = "none";
+        public const string EncryptionAesRc4Psk = "aes_rc4_psk";
+        public string Encryption { get; internal set; } = EncryptionNone;
+        public bool UseEncryption => Encryption == EncryptionAesRc4Psk;
+
         public bool SameAs(GoveeSettings other) =>
             other != null && Enabled == other.Enabled && NamePrefix == other.NamePrefix
-            && Address == other.Address && Brightness == other.Brightness && SegmentCount == other.SegmentCount;
+            && Address == other.Address && Brightness == other.Brightness && SegmentCount == other.SegmentCount
+            && Encryption == other.Encryption;
 
         internal GoveeSettings Copy() => new GoveeSettings
         {
@@ -344,6 +356,7 @@ namespace Service
             Address = Address,
             Brightness = Brightness,
             SegmentCount = SegmentCount,
+            Encryption = Encryption,
         };
 
         // Lenient parse of res/ambilight.json's govee section.
@@ -362,6 +375,21 @@ namespace Service
             s.Address = OutputConfig.GetString(obj, "address", s.Address, "govee", warnings, ref valid);
             s.Brightness = OutputConfig.GetInt(obj, "brightness", s.Brightness, 0, 100, "govee", warnings, ref valid);
             s.SegmentCount = OutputConfig.GetInt(obj, "segmentCount", s.SegmentCount, 1, GoveeProtocol.MaxSegmentsInColourMask, "govee", warnings, ref valid);
+            string encryption = OutputConfig.GetString(obj, "encryption", "", "govee", warnings, ref valid);
+            switch ((encryption ?? "").Trim().ToLowerInvariant())
+            {
+                case "":
+                case EncryptionNone:
+                    s.Encryption = EncryptionNone;
+                    break;
+                case EncryptionAesRc4Psk:
+                    s.Encryption = EncryptionAesRc4Psk;
+                    break;
+                default:
+                    warnings.Add($"govee.encryption \"{encryption}\" is not \"{EncryptionNone}\" or \"{EncryptionAesRc4Psk}\"");
+                    valid = false;
+                    break;
+            }
 
             if (enabled && string.IsNullOrEmpty(s.Address) && string.IsNullOrEmpty(s.NamePrefix))
             {
