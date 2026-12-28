@@ -448,3 +448,288 @@ Custom WGT/TPK) — no limit is documented in the sources found; route 3's
   `.wgt` artifact filename/size.
 - **Deviation:** the `.wgt` was not produced or downloaded; everything
   downstream of the CI run is still pending the step above.
+
+### Update (2026-12-27, later): Actions enabled — build succeeded, package in hand
+
+- Dalton enabled Actions on the fork. Trigger commit
+  `89b69f16ef455873913febda4d1ba85842732d91` (GOVEE_NOTES.md docs commit)
+  was pushed to `main`.
+- **Build run:** https://github.com/panhead2016/tizen-os-ambilight-pangovee/actions/runs/52231031857
+  (workflow `build.yml`, run id 52231031857) — status **completed**,
+  conclusion **success**. A `changesets.yml` run for the same SHA also
+  ran; it did not block the build.
+- **Artifact taken:** `tv-package` (artifact id 18023952127, zip
+  284,460 bytes) — the default capture-backend `auto` package from
+  `tv-package.yml`. The run produced no forced-backend variants
+  (`tv-package-videoPlane` / `-parallel` / `-screen`); the only other
+  artifact was `esp32-firmware`, not used.
+- **Package:** `ambilight-tv-v1.6.1.wgt`, **285,474 bytes**, SHA-256
+  verified against the artifact's own `SHA256SUMS-tv.txt`
+  (`918616fecc50601fe3ccf966b657be3e46bb6d4376c07626509a0febdbea1c2b`).
+  Saved to
+  `~/workspace/goals/govee-t3-camera-free-ambilight-for-samsung-s90f/files/ambilight-tv-v1.6.1.wgt`.
+- Note: Actions *reads* (runs/artifacts/logs) work fine with the
+  connector token; only the Actions *permissions* settings endpoint was
+  403. The earlier "CI never started" state was solely the fork's
+  Actions-disabled default, now resolved.
+
+## Connection-drop research (2026-12-27)
+
+On-TV symptom (v1.6.1): scan finds `Govee_H6098_2A79`, GATT connect succeeds,
+service + write characteristic resolve, power/brightness/colour writes return
+success — then the lamp drops the link after a few seconds, every time
+(connect → writes OK → "Bluetooth connection lost" → reconnect loop).
+Researched against ha-govee-led-ble rev `955ea586`, cloned at
+`~/workspace/ha-govee-led-ble-ref`. All citations below are to that clone
+(paths relative to `custom_components/ha_govee_led_ble/`).
+
+### What the reference does after connect (that we don't)
+
+`Link._connect` / `Link._prepare` (`runtime/link.py:130-205`), in order:
+
+1. Resolve the service plus **both** characteristics; the READ characteristic
+   (…2b10) is mandatory — connect fails without it (`link.py:131-136`).
+2. If the ENCRYPTION characteristic (…2b12) exists in the service, **read
+   it** and feed the value to `EncryptionSession.select()`
+   (`link.py:138-142`; `runtime/encryption.py:71-86`) to choose the session
+   format (plaintext / v1 / v2) before anything is written.
+3. **Subscribe to notifications on the READ characteristic**
+   (`client.start_notify(reader, …)`, `link.py:182-185`) — before any user
+   command. Every lamp reply (handshake replies, query answers, command
+   confirmations) arrives on this characteristic.
+4. If the marker selected an encrypted scheme, run the **handshake**: write
+   request packets to the WRITE characteristic and await each step's reply
+   via notifications (`link.py:186-198`). No control frame is sent before
+   the session is "ready".
+
+Our `GoveeBleOutput.Connect()` does none of steps 1–4 beyond resolving the
+WRITE characteristic: no read-char resolution, no marker read, no notify
+subscription, no queries — `ReadUuid`/`EncryptionUuid` are defined in
+`GoveeProtocol.cs` but referenced nowhere else in the service (grep-verified
+2026-12-27). First frames out are Power + Brightness, then colour frames.
+
+### (a) Subscribe / post-connect reads
+
+- Subscribe: yes, always, on …2b10, before commands (above).
+- Read: yes — the …2b12 marker read, when the characteristic is present.
+- Queries: not inside `_connect`, but the first session on every new
+  connection reads identity before operating (`runtime/commands.py:538-560`,
+  `commands.py:544-547`; docs/architecture.md §3: "Read firmware, hardware
+  and any extra identity values on connection, after any encryption
+  handshake"). For H6099 the identity query is `physical_ic_count`
+  (`models/h6099/__init__.py:11`).
+
+### (b) Periodic traffic / how it copes with lamp-ended links
+
+- No dedicated keepalive frame exists. Liveness is workload. `Link`
+  docstring (`link.py:38-40`): *"In release mode (the default) an idle link
+  disconnects; in hold mode we leave it up (the coordinator's poll keeps it
+  busy, because lamps end a quiet link)."*
+- Default (release) mode: connections are per-command/poll bursts; the link
+  is released after `idle_release` = **3.0 s** idle (`models/status.py:78`;
+  `link.py:96-110`). The coordinator polls every 30 s in this mode
+  (`coordinator.py:36`), reconnecting each time.
+- Hold mode: coordinator poll every `pacing.hold_poll` = **2.0 s**
+  (`coordinator.py:40-44`; `models/status.py:79`). Each poll runs the due
+  queries (`runtime/commands.py:748-758`): a power query on every poll,
+  state queries every `state_poll` = 15 s, segment pages every
+  `segment_poll` = 60 s (`models/status.py:80-81`). These are `0xAA`
+  queries whose replies arrive as notifications — two-way traffic.
+- Coping with drops: sessions are disposable — a fresh client per
+  connection (`link.py:1`), identity re-read and requested state re-applied
+  on every reconnect (`commands.py:544-560`; architecture.md §3.3: "A write
+  whose confirmation reads end the link stays requested until a new
+  connection reads it"). A lost held link triggers a refresh/reconnect
+  (`coordinator.py:262-265`). More than ten consecutive unanswered queries
+  end the link (architecture.md §3.3).
+- Framing fact: the reference **never** holds this lamp family open without
+  the poll cadence behind it; a permanent, write-only connection is outside
+  its tested envelope.
+
+### (c) The encryption characteristic (…2b12)
+
+- It is a session-format **marker**, read at connect (above).
+  `parse_marker` (`protocol/encryption.py:52-65`): empty or unrecognised
+  payload → version 0 (plaintext); a recognised marker declares version 1
+  or 2 and, in the with-protocol-ID format, also sets the "encrypted" flag.
+- v1 scheme: AES-ECB for complete blocks + RC4 for the remainder, no
+  authentication (`protocol/encryption_v1.py:28-96`; docs/architecture.md
+  "Bluetooth encryption limits"). v2 scheme: AES-ECB key derivation from
+  SKU + MAC, AES-GCM payloads (`protocol/encryption_v2.py:60-68`).
+- If v1/v2 is selected, the handshake (writes + awaited notification
+  replies) must complete before any control frame, and every later frame
+  is cipher-encoded (`runtime/encryption.py:88-128`). "A failed handshake
+  never falls back to plaintext" (docs/architecture.md, "Connections and
+  writes"). The lamp also advertises an encryption flag; if a lamp starts
+  advertising "encrypted" mid-session, the open session is closed
+  (`runtime/encryption.py:60-69`; `link.py:92-94`).
+- Which lamps: decided per-lamp at runtime from the characteristic's
+  presence/payload, not from model-package code. Regression evidence shows
+  v1/v2-required lamps are specific models (H61F5 #392, H1A42 #391, H1A43
+  #835 — `docs/regression-cases.md`); H6097/H6099 appear there only for
+  video/music/discovery, never encryption. Caution (case #651;
+  `tests/runtime/test_encryption.py:214`): on some plaintext lamps …2b12
+  carries OTA data, not a marker — `parse_marker` treats non-marker
+  payloads as plaintext, so reading it is safe.
+- **UNVERIFIED for H6098:** whether its GATT table exposes …2b12 at all,
+  and if so what the payload parses to. Nobody has read it on the real
+  unit. This is the cheapest decisive fact available (see recommendation).
+
+### (d) Write type and response expectations
+
+- GATT level: write-without-response, `_WRITE_RESPONSE = False`
+  (`runtime/link.py:33`, used at `link.py:225, 248`) — same as ours.
+- Protocol level: the transmit path is transactional. `Exchange.send`
+  (`runtime/exchange.py:266-293`): "Write frames in order, each waiting up
+  to `wait` seconds for its own reply, registered before the write" —
+  `wait` is `pacing.reply` = 6.0 s (`models/status.py:76`). Replies are
+  notifications on …2b10. "A write returning does not confirm the lamp
+  applied it" (docs/architecture.md). A write Bluetooth refuses on a live
+  link is resent up to 3× at 0.1 s; a timed-out write is never resent
+  (`link.py:34, 240-261`). Inter-frame pacing for ordinary commands is 0 —
+  raw write rate is not a differentiator; the reply-waiting is.
+
+### Ranked candidate causes for our connect → drop loop
+
+1. **No notification subscription on …2b10.** The reference subscribes
+   immediately after connect, before any command; the CCCD write is the
+   one post-connect act the lamp firmware can directly observe, and the
+   whole reply protocol depends on it. Best fit for "accepted, then
+   dropped within seconds": a central that never completes the session
+   ritual the reference performs on every connection. Also a prerequisite
+   for candidates 2 and 3's remedies.
+2. **Encryption marker never read; possible unperformed handshake.** If
+   the H6098's …2b12 declares v1/v2, the lamp expects the handshake before
+   control frames and an encrypted wire format after it; our plaintext
+   writes would be GATT-accepted but protocol-ignored, and the
+   unhandshaken session dropped. Fits the symptom equally well, but gated
+   on the UNVERIFIED marker fact (family evidence leans plaintext).
+3. **No two-way traffic (no queries, no replies consumed).** Hold mode
+   exists precisely "because lamps end a quiet link" (`link.py:38-40`),
+   kept busy with query/reply exchanges every 2 s. Our link is write-only
+   at ~7 fps — busy on the wire, but from the lamp's protocol view no
+   exchange ever completes. Fits a seconds-scale session timeout measured
+   in exchanges rather than writes.
+4. **No identity/state read before operating** (reference reads identity
+   on every connection first). Part of the same ritual gap; weaker alone.
+5. **Unpaced back-to-back writes at connect** (Power, Brightness, colour
+   with no waits). The reference serialises frames behind reply waits, but
+   its inter-command pacing is otherwise 0 — unlikely as sole cause.
+6. **Connection-parameter / stack differences (Tizen vs BlueZ).** No
+   supporting evidence: the reference connects with OS defaults via
+   bleak-retry-connector (`runtime/ble_connection.py:117-131`). Not
+   actionable from the reference code.
+
+### Recommended first code change (specified, NOT implemented)
+
+In `GoveeBleOutput.Connect()` (`tv/service/GoveeBleOutput.cs`, the block
+after `GetService`), mirror `Link._prepare`/`_connect` order:
+
+1. Resolve the READ characteristic too:
+   `service.GetCharacteristic(GoveeProtocol.ReadUuid)`; fail the connect
+   if absent (as `link.py:132-133` does).
+2. If `service.GetCharacteristic(GoveeProtocol.EncryptionUuid)` is
+   non-null, read its value before any write, log the raw bytes, and parse
+   per `protocol/encryption.py:52-65` (empty/unrecognised → plaintext).
+   Tizen route to verify against TizenFX docs + the CI compile check (the
+   earlier verified-API list in these notes does not cover reads):
+   `BluetoothGattClient.ReadValueAsync(BluetoothGattCharacteristic)` with
+   the value delivered via the characteristic's `ValueChanged` event.
+3. Enable notifications on the READ characteristic before sending
+   Power/Brightness: write its CCCD (descriptor
+   `00002902-0000-1000-8000-00805f9b34fb`, obtained via
+   `BluetoothGattCharacteristic.GetDescriptor(...)`) with value
+   `{0x01, 0x00}` via `BluetoothGattClient.WriteValueAsync(descriptor)`,
+   and attach a `ValueChanged` handler that at minimum logs/drains
+   notification frames. (Same docs-verification caveat as step 2.)
+4. Only then send Power/Brightness/colour, as today.
+5. If the parsed marker is v1 or v2: stop — do not fall back to plaintext
+   writes. The next change is porting the handshake
+   (`protocol/encryption_v1.py` / `protocol/encryption_v2.py` schemes,
+   driven as in `link.py:186-198` + `runtime/encryption.py:88-113`).
+
+This change is also the discriminating experiment: the marker value kills
+or confirms candidate 2, and subscribe-first tests candidate 1. Follow-up
+if drops persist with a plaintext marker and subscription in place:
+reproduce the hold-mode cadence — a periodic query on the held connection
+(e.g. the power query) whose reply is awaited on the subscribed
+characteristic (candidate 3).
+
+## v1.6.2 ritual fix (2026-12-27)
+
+Implements the fix sketched at the end of "Connection-drop research":
+`GoveeBleOutput.Connect()` now performs the reference's post-connect
+ritual before the first control frame. The worker/mailbox/backoff design
+is unchanged; only `Connect()` and the status surface moved.
+
+What changed, in reference terms (`runtime/link.py` rev `955ea586`):
+
+1. **READ characteristic is mandatory** — `Connect()` resolves
+   `GoveeProtocol.ReadUuid` (…2b10) right after the write characteristic
+   and fails the connect if it is absent, mirroring `_prepare`
+   (`link.py:131-136`), which raises without a reader.
+2. **Encryption marker read before any write** — when the service has
+   the …2b12 characteristic, its value is read
+   (`BluetoothGattClient.ReadValueAsync`, value taken from the
+   characteristic's `Value` property — both verified against the
+   Tizen.NET.API6 reference assembly, correcting the research sketch's
+   guess that the value arrives via `ValueChanged`; that event is the
+   notification channel) and classified by `GoveeMarkerParser.ParseMarker`
+   in `GoveeProtocol.cs`, a port of `parse_marker`
+   (`protocol/encryption.py`) against `protocol/blocks/encryption.ksy`:
+   byte 0 is the format (1 = version_only: `[1][version][tail…]`;
+   2 = with_protocol_id: `[2][version][fast_connect][protocol_type u16be]
+   [protocol_code][tail…]`); any other format byte leaves the body
+   unparsed and declares plaintext, as do an empty value and version 0.
+   A recognised format too short for its fields is Invalid (the reference
+   raises INVALID_MARKER). The port reproduces all ten vectors in the
+   reference's `tests/protocol/test_encryption.py` (checked with a
+   throwaway harness before this build). The raw bytes, parsed session
+   and raw version are logged as a `GoveeMarker` event. A failed or
+   timed-out read is logged and the connect continues without the marker
+   — the value is only ever classified, never trusted (reference case
+   #651: a lamp whose 2b12 carries unrelated OTA data).
+3. **Notification subscription before Power/Brightness** —
+   `ValueChanged` handler attached to the read characteristic, then
+   `{0x01, 0x00}` written to its CCCD
+   (`GoveeProtocol.CccdUuid` = 00002902-0000-1000-8000-00805f9b34fb,
+   via `GetDescriptor` + `BluetoothGattClient.WriteValueAsync(descriptor)`,
+   both assembly-verified), mirroring `client.start_notify(reader, …)`
+   (`link.py:182-185`). A missing CCCD or a refused write fails the
+   connect loudly rather than silently skipping the step under test.
+   The handler drains notifications and counts them; the count is in
+   the status as `govee.notifications` (schema + generated types
+   updated to match).
+4. **Then as before** — Power(true), Brightness, colour frames. The
+   `GoveeConnected` log line now ends with the marker classification:
+   `marker=plaintext-v0` / `marker=v1` / `marker=v2` / `marker=none`
+   (no 2b12 characteristic) / `marker=read-failed` / `marker=invalid`.
+
+Deliberately NOT done, per the research section's step 5: this build
+sends plaintext control frames whatever the marker says. If the log
+shows `marker=v1` or `marker=v2`, the follow-up is porting that
+scheme's handshake (`protocol/encryption_v1.py` /
+`protocol/encryption_v2.py`, driven as in `link.py:186-198`) — never a
+silent plaintext fallback. The code says so at the marker read.
+
+Verification before pushing: check build
+(`dotnet build .github/tv-service-check/ServiceCheck.csproj -c Release
+-warnaserror:CS0168,CS0219,CS0162`) — 0 warnings, 0 errors; test suite
+(`dotnet run --project .github/tv-service-check/Tests/ServiceTests.csproj
+-c Release`) — ALL TESTS PASSED; marker-vector harness — 10/10.
+
+What the next on-TV log should show if the ritual is the fix:
+
+- one `GoveeMarker` line per connect attempt, e.g.
+  `raw=… session=plaintext-v0 version=0` (or the lamp's real answer);
+- `GoveeConnected: Govee_H6098_2A79 (…) segments=14 brightness=100
+  marker=plaintext-v0`;
+- **no `GoveeDisconnected` after it** — the link stays up and colour
+  frames flow; the status panel's `govee.notifications` count may climb
+  as the lamp answers.
+
+If instead the log shows `marker=v1`/`marker=v2`, the drop is explained
+and the handshake port is next. If the marker is plaintext and the link
+still drops with the subscription in place, the follow-up is the
+hold-mode cadence from the research section (periodic awaited query on
+the held connection).
