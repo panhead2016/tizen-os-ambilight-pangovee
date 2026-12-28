@@ -21,12 +21,21 @@
   flex: 1;
   min-height: 0;
   display: grid;
-  /* Three cards since the Govee card joined (1.7.0); the ESP32 buttons stack (below)
-     because side-by-side they no longer fit a card. */
-  grid-template-columns: repeat(3, minmax(0, 1fr));
+  /* Two across since 1.7.1: the ESP32 and HyperHDR cards share the top row
+     and the Govee card spans the full width below (.out-card-wide). The
+     1.7.0 three-across grid squeezed every card — the Govee facts had no
+     room and the ESP32 buttons had to stack. */
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  grid-template-rows: minmax(0, 1fr) auto;
   gap: 28px;
   margin-top: 36px;
 }
+
+.out-card-wide { grid-column: 1 / -1; }
+
+/* The state slot in a card head where the other cards carry their switch:
+   the Govee card is report-only, so it carries its status pill there. */
+.out-card-state { margin-left: auto; flex-shrink: 0; }
 
 .out-card {
   display: flex;
@@ -92,6 +101,10 @@
 }
 .out-facts > div { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
 .out-facts dt { font-size: 16px; color: var(--ui-muted); }
+
+/* The full-width Govee card's facts: five across, one per Diagnostics fact. */
+.out-facts-wide { grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 28px; }
+.out-facts-wide dd { overflow: hidden; text-overflow: ellipsis; }
 .out-facts dd {
   margin: 0;
   display: flex;
@@ -106,7 +119,7 @@
 .out-bars span { width: 5px; border-radius: 1px; background: #3a4555; }
 .out-bars span.on { background: var(--ui-ok); }
 
-.out-buttons { display: grid; grid-template-columns: minmax(0, 1fr); gap: 16px; }
+.out-buttons { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; }
 .out-buttons .ui-btn,
 .out-conn .ui-btn,
 .out-header-aside .ui-btn {
