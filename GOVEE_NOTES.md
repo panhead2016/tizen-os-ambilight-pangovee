@@ -2856,3 +2856,164 @@ Artifact `tv-package` (default), `ambilight-tv-v1.14.1.wgt`,
 the goal's `files/` folder. Next step is Dalton's: install
 v1.14.1 and run the retest protocol above — sessions 2 and 3 are
 the gate.
+
+## v1.14.2 saturation boost + subtitle filter (shipped 2026-12-28)
+
+Two Dalton-approved colour treatments, both applied to the plan
+INPUT in `GoveeBleOutput.PublishDesired` (worker thread, capture
+rate, on a private copy of the frame — the frame may be shared
+with the other outputs). Neither touches the send path: paint
+sets, the burst cap, the abandon bound and the session-start
+reset are exactly v1.14.1's. New code lives in `GoveeColour.cs`
+(pure, test-compiled like GoveeZones).
+
+### The saturation boost — a port, with its provenance
+
+Dalton, on the v1.14.1 movie test: "I kinda wish it put a smidge
+more color on it" — then: "Do the same sat boost as the other
+repo." The other repo is theoryofchao/govee-tv-backlight-sync;
+its colour code is `src/local/glowsync/Picture.java`, re-read in
+full for this build. Their findings (docs/findings.md,
+"Colours"): zone AVERAGING left mixed zones at 46–73%
+saturation; "letting the strongest hue win, then boosting it,
+gave 75–100%."
+
+Their pipeline has two halves:
+
+- **Strongest-hue selection** (`Picture.vivid`): per zone,
+  pixels vote for their hue (24 bins) weighted by
+  colourfulness^1.5, votes are smoothed over time, and the
+  zone's colour is a weighted average (in linear space) of the
+  pixels near the winning hue. **NOT ported — it cannot be.**
+  It selects among a zone's PIXELS; our samples arrive
+  pre-averaged from the Samsung video processor, one colour per
+  edge point, the pixels already mixed by the hardware. There
+  is nothing left to vote over. This is the half their 75–100%
+  figure belongs to, so expect this build to land below it on
+  mixed zones; the gap is the missing vote, not the factor.
+- **finish()** — ported WHOLE, as `GoveeColourFinish`:
+  `grey = (r+g+b)/3`; each channel pushed from the grey,
+  `c = clamp(grey + (c − grey) × boost)`; then a brightness
+  gain `top < 5 ? 0 : sqrt(top/255) × 255/top` (top = max
+  channel after the push) lifts dark colours most and sends
+  near-black to true black. The push cannot tint whites (a
+  channel at the grey does not move) and the gain is one factor
+  for all channels (it cannot tint either); both properties are
+  pinned by tests.
+
+Factors: their finish() runs at **1.4** on the averaging path
+(`Picture.colors`) and at **1.8 / 2.6** on the vivid path
+(looks 1 / 2; the app's default look is 2). Our default is
+**1.4** — the only factor they ever apply to an averaged
+colour, which is the input we have. The knob is
+`govee.satBoost` (0.5..3.0), so 1.8 / 2.6 are one config edit
+away if Dalton wants the push harder. One deliberate deviation:
+**satBoost == 1.0 is a true off** (whole transform skipped);
+their finish(1.0) would still apply the dark-lift gain. Ours
+defines 1.0 as off so the treatment can be A/B'd against
+v1.14.1 exactly. Rounding: they round after a smoothing stage;
+we round at the transform — immaterial at byte precision.
+
+Worked examples (pinned in the tests): white stays
+(255,255,255); mid grey (128,128,128) stays neutral, lifted to
+181 by the gain; a muted average (100,90,60) → (165,143,78) —
+chroma 40 → 87; a dull red (120,30,30) → (192,24,24).
+
+The boost is applied to the colours each planning path
+consumes — per-segment colours on the zones path, the
+whole-strip average on the fallback path — so the paint
+planner, the masked fallback and the session-start reset
+(which averages the published targets) all see treated
+colours.
+
+### The subtitle filter
+
+Dalton: "It probably needs to ignore subtitles too." The
+bottom capture samples sit where subtitles render; every line
+used to flash the strip's bottom bright white in dark scenes.
+`GoveeSubtitleFilter` runs FIRST, on raw samples (its
+thresholds are calibrated on picture values; the boost would
+move them), in capture space — which samples are "bottom" is
+a property of the capture walk (EdgeFrame: samples H+V ..
+H+V+H−1), independent of the zone map — and only ever
+rewrites bottom samples. A sample is HELD at its last settled
+colour while it shows the subtitle signature:
+
+- bright: max channel ≥ 70, and
+- a leap: max channel ≥ 45 above the sample's settled
+  baseline (a subtitle appears within one frame), and
+- near-white: chroma (max − min) ≤ 35 — fire, brake lights
+  and explosions are saturated and pass untouched, and
+- a dark scene: mean max-channel of the NON-bottom samples
+  ≤ 110 (a generally bright scene is never damped).
+
+The hold is an exact freeze — no fade, no smear — and it ends
+the frame the signature breaks (line gone, sample colours up,
+scene brightens): the real colour passes that same frame, so
+the filter adds zero latency to anything it does not hold.
+Brightness that holds the signature CONTINUOUSLY for
+**3000 ms** is judged genuine (a held white car, a lit window
+low in frame), released, and becomes the new baseline. A
+scene CUT — mean per-channel change across the non-bottom
+samples > 40 — resets every baseline to the new frame at
+once: a decisive cut passes whole, immediately.
+
+Known limits, by construction: a cut that changes ONLY the
+bottom edge is indistinguishable from a subtitle and is held
+like one (≤ 3000 ms); back-to-back dialogue with no dark gap
+for a full 3000 ms releases once and then passes; a lone
+sustained near-white object low in a dark frame waits up to
+3000 ms to be believed. The knob is `govee.subtitleFilter`
+(default ON; false restores the raw samples exactly).
+
+### Tests
+
+New `GoveeColourTests.cs` (28 checks): finish() pins computed
+from the reference transform by hand (white identity, grey
+neutrality + lift, near-black → black, saturated identity,
+the muted-average and dull-red worked examples, clamping at
+2.6, boost 1.0 as true off, ApplyToAll); filter scenarios at
+the 14-sample layout (a 1 s subtitle flash held throughout
+and clean the frame it ends; per-sample independence —
+saturated and dark neighbours pass while the centre is held;
+sustained brightness held just inside 3000 ms, released at
+3000 ms, and the baseline moved; a scene cut passing whole
+on the first frame; an explosion passing immediately; a
+bright scene never damped; a wrong-length frame ignored);
+config (defaults 1.4 / on, explicit values honoured, 1.0
+valid, out-of-range satBoost disabling the output with a
+warning). Local validation: API6 check build **0 warnings /
+0 errors**; full suite **ALL TESTS PASSED**; protocol check
+clean; sync-versions --check clean. Byte-exact read-back
+verified on all ten changed files.
+
+### Retest protocol (Dalton)
+
+1. Install v1.14.2 **signed with your own certificate** (the
+   v1.14.1 lesson: Jelly2Sams-signed installs are removed by
+   the TV within minutes; own-certificate installs stay).
+2. Colour: a mixed scene (blue sky + warm windows is the
+   reference example) should read visibly richer than
+   v1.14.1, with whites still white. If it is too much or too
+   little, `satBoost` in the baked config is the dial — 1.8 is
+   their vivid factor; say the word and it is rebuilt.
+3. Subtitles: a dark scene with dialogue — the bottom of the
+   strip should stay with the scene instead of flashing per
+   line, and a bright scene change right after dialogue
+   should land immediately.
+4. The v1.14.1 gates still apply: paint sessions 2 and 3
+   stay fast (complete sets), and the movie-length hold is
+   the last checklist item.
+
+### Ship record
+
+Ten content commits ending at **5c956bc9** ("release:
+v1.14.2 (synced service version)"). Build run **52289667205**
+— conclusion **success**.
+https://github.com/panhead2016/tizen-os-ambilight-pangovee/actions/runs/52289667205
+Artifact `tv-package` (default), `ambilight-tv-v1.14.2.wgt`,
+**302,328 bytes**, SHA-256
+**83940283113c9cdec399c63cbbc133c890fa8593adf9155ca1d40b80e2b01afe**
+— verified against the artifact's SHA256SUMS-tv.txt and saved
+to the goal's `files/` folder. Next step is Dalton's: install
+v1.14.2 (own certificate) and run the retest protocol above.
