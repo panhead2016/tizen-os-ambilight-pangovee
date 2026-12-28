@@ -1,5 +1,7 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.Globalization;
 using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
@@ -75,6 +77,7 @@ namespace Service
         private const int HandshakeConfirmTimeoutMs = 1000;
         private const int EchoFilterWindowMs = 2000;
         private const int HeartbeatIntervalMs = 2000;
+        private const int ModePublishMs = 400;   // v1.15.0: mode-state republish cadence (manual hold / calibration steps)
         private const int MaxQueuedNotifications = 64;
         // Liveness (v1.7.1, see GoveeWatchdog.cs): no GATT wait is unbounded.
         // A CONNECT-TIME write that has not completed by WriteTimeoutMs is
@@ -249,8 +252,22 @@ namespace Service
         // included; they are exempt from the cap, not from pacing).
         private const int WritePacingMs = 25;
 
-        private readonly GoveeSettings _settings;
+        // Swapped by UpdateLiveSettings (main thread) with a settings snapshot whose
+        // live-appliable values changed; read as a snapshot wherever it is used.
+        private volatile GoveeSettings _settings;
         private readonly Action<string, string> _log;
+        // Live one-shots queued by UpdateLiveSettings (a brightness change): the writer
+        // drains them ahead of its session one-shots, with the abandoned-write retry.
+        private readonly ConcurrentQueue<(byte[] Plain, string Kind)> _liveOneShots = new ConcurrentQueue<(byte[] Plain, string Kind)>();
+        // The runtime mode (v1.15.0): GoveeMode.Ambilight follows the capture feed;
+        // Manual holds one exact colour; Calibration runs GoveeCalibration. Runtime
+        // only — never saved; a new output starts in Ambilight.
+        private volatile string _mode = GoveeMode.Ambilight;
+        private byte _manualR, _manualG, _manualB;   // written before _mode flips to Manual
+        private long _modeStartTicks;                // when the current mode began (calibration steps)
+        private long _nextModePublishTicks;          // worker-owned: next mode-state publish
+        private int _lastH = Config.TargetCaptureW;  // geometry of the newest offered frame,
+        private int _lastV = Config.TargetCaptureH;  // for the calibration pattern's walk
         private readonly AutoResetEvent _wake = new AutoResetEvent(false);
         private readonly AutoResetEvent _writerWake = new AutoResetEvent(false);
         private readonly CancellationTokenSource _cts = new CancellationTokenSource();
@@ -346,6 +363,12 @@ namespace Service
             w.WriteNumber("writeErrors", Interlocked.Read(ref _writeErrors));
             w.WriteNumber("notifications", Interlocked.Read(ref _notifications));
             w.WriteString("lastError", _lastError);
+            string mode = _mode;
+            w.WriteString("mode", mode);
+            if (mode == GoveeMode.Manual)
+                w.WriteString("manualColor", $"#{_manualR:X2}{_manualG:X2}{_manualB:X2}");
+            else
+                w.WriteString("manualColor", (string)null);
             w.WriteEndObject();
         }
 
@@ -365,9 +388,45 @@ namespace Service
         // An EdgeFrame for the lamp. Never blocks: the newest frame wins.
         public void Offer(EdgeFrame frame)
         {
+            _lastH = frame.H;
+            _lastV = frame.V;
             Interlocked.Exchange(ref _pending, frame);
             _wake.Set();
         }
+
+        // The live-appliable half of a settings change (v1.15.0): brightness, satBoost
+        // and subtitleFilter only (App.ApplyOutputs checks SameLiveAs first). The new
+        // snapshot is swapped in at once — the colour path reads it on its next frame —
+        // and a brightness change is queued as a one-shot for the live session, so the
+        // lamp's brightness moves without a reconnect. Safe on the main thread.
+        public void UpdateLiveSettings(GoveeSettings next)
+        {
+            var old = _settings;
+            _settings = next;
+            if (old == null || old.Brightness != next.Brightness)
+                _liveOneShots.Enqueue((GoveeProtocol.Brightness(next.Brightness), "brightness"));
+            _log("GoveeSettings", Invariant($"live brightness={next.Brightness} satBoost={next.SatBoost.ToString("0.0", CultureInfo.InvariantCulture)} subtitleFilter={next.SubtitleFilter}"));
+            _writerWake.Set();
+        }
+
+        // Switch the runtime mode (v1.15.0, set-govee). Manual and calibration states
+        // are published by the worker on its wake cadence until the mode returns to
+        // ambilight, when the capture feed takes over again with its next frame.
+        public void SetMode(GoveeModeRequest request)
+        {
+            if (request.Mode == GoveeMode.Manual)
+            {
+                _manualR = request.R;
+                _manualG = request.G;
+                _manualB = request.B;
+            }
+            _modeStartTicks = Environment.TickCount64;
+            _nextModePublishTicks = 0;
+            _mode = request.Mode;
+            _wake.Set();
+        }
+
+        public string Mode => _mode;
 
         // Skip the current backoff and try to connect right away (e.g. user pressed Start).
         public void ReconnectNow()
@@ -490,6 +549,20 @@ namespace Service
                         _log("GoveeStatus", Invariant($"frames={Interlocked.Read(ref _framesSent)} notifications={Interlocked.Read(ref _notifications)} lastAckAgeMs={(lastNotification == 0 ? -1 : statusNow - lastNotification)} writes={writeCount} writeAvgMs={writeAvgMs} writeMaxMs={writeMaxMs} abandons={abandons} capped={capped} sets={sets} session={(_settings.UseEncryption ? GoveeSettings.EncryptionAesRc4Psk : GoveeSettings.EncryptionNone)}"));
                     }
 
+                    // In a runtime mode (v1.15.0) the worker publishes the mode's
+                    // state on a cadence instead of the capture feed: manual holds
+                    // its colour, calibration steps its pattern. Returning to
+                    // ambilight hands control back to the feed with its next frame.
+                    if (_mode != GoveeMode.Ambilight)
+                    {
+                        if (statusNow >= _nextModePublishTicks)
+                        {
+                            _nextModePublishTicks = statusNow + ModePublishMs;
+                            PublishModeState(statusNow);
+                        }
+                        continue;
+                    }
+
                     // Every offered frame becomes the newest desired state
                     // for the writer (v1.10.0). The EdgeFrame mailbox holds
                     // only the newest frame and the state mailbox only the
@@ -520,8 +593,64 @@ namespace Service
         // writer's planner diffs them); any other geometry publishes the
         // whole-strip average with a fresh generation, preserving the
         // fallback's resend-per-publish behaviour.
+        // The worker's mode-state publisher (v1.15.0): manual publishes its exact
+        // colour (no subtitle filter, no saturation finish — a picked colour stays
+        // the picked colour); calibration publishes the current step's walk-space
+        // frame through the production zone map, so the segments that light are
+        // the mapping the feed itself uses. Without zones, both fall back to the
+        // whole-strip state.
+        private void PublishModeState(long nowTicks)
+        {
+            var settings = _settings;
+            if (_mode == GoveeMode.Manual)
+            {
+                PublishUniform(_manualR, _manualG, _manualB, settings);
+                return;
+            }
+            int step = GoveeCalibration.StepAt(nowTicks, _modeStartTicks);
+            var (r, g, b) = GoveeCalibration.StepColour(step);
+            if (_zonesEnabled)
+            {
+                int h = _lastH, v = _lastV;
+                var map = GoveeZoneMap.BuildMap(settings.SegmentCount, h, v, settings.ZoneStart, settings.ZoneFlip);
+                if (map != null)
+                {
+                    var colours = GoveeZoneMap.SegmentColours(GoveeCalibration.FrameRgb(h, v, step), map);
+                    _desired.Publish(GoveeDesiredState.ForSegments(colours));
+                    _writerWake.Set();
+                    return;
+                }
+            }
+            _desired.Publish(GoveeDesiredState.ForStrip(r, g, b, Interlocked.Increment(ref _publishGeneration)));
+            _writerWake.Set();
+        }
+
+        private void PublishUniform(byte r, byte g, byte b, GoveeSettings settings)
+        {
+            if (_zonesEnabled)
+            {
+                var colours = new byte[settings.SegmentCount * 3];
+                for (int i = 0; i < colours.Length; i += 3)
+                {
+                    colours[i] = r;
+                    colours[i + 1] = g;
+                    colours[i + 2] = b;
+                }
+                _desired.Publish(GoveeDesiredState.ForSegments(colours));
+            }
+            else
+            {
+                _desired.Publish(GoveeDesiredState.ForStrip(r, g, b, Interlocked.Increment(ref _publishGeneration)));
+            }
+            _writerWake.Set();
+        }
+
         private void PublishDesired(EdgeFrame frame)
         {
+            // One settings snapshot for the whole publish: a live swap
+            // (UpdateLiveSettings) applies from the next frame, never half-way
+            // through this one.
+            var settings = _settings;
             // Colour treatment (v1.14.2, GoveeColour.cs) works on a
             // private copy of the frame: the frame itself may be
             // shared with the other outputs, and the treatment is
@@ -534,17 +663,17 @@ namespace Service
             // session-start reset (which averages the published
             // targets) inherits the treated colours.
             var rgb = (byte[])frame.Rgb.Clone();
-            if (_settings.SubtitleFilter)
+            if (settings.SubtitleFilter)
                 _subtitleFilter.Apply(rgb, frame.H, frame.V, Environment.TickCount64);
 
             if (_zonesEnabled && rgb.Length == GoveeZoneMap.LayoutSegments * 3)
             {
                 var map = _zoneMap ??= GoveeZoneMap.BuildMap(
-                    _settings.SegmentCount, frame.H, frame.V, _settings.ZoneStart, _settings.ZoneFlip);
+                    settings.SegmentCount, frame.H, frame.V, settings.ZoneStart, settings.ZoneFlip);
                 if (map != null)
                 {
                     var colours = GoveeZoneMap.SegmentColours(rgb, map);
-                    GoveeColourFinish.ApplyToAll(colours, _settings.SatBoost);
+                    GoveeColourFinish.ApplyToAll(colours, settings.SatBoost);
                     _desired.Publish(GoveeDesiredState.ForSegments(colours));
                     _writerWake.Set();
                     return;
@@ -561,7 +690,7 @@ namespace Service
                 b += rgb[i + 2];
             }
             var average = new[] { (byte)(r / samples), (byte)(g / samples), (byte)(b / samples) };
-            GoveeColourFinish.Apply(average, 0, _settings.SatBoost);
+            GoveeColourFinish.Apply(average, 0, settings.SatBoost);
             _desired.Publish(GoveeDesiredState.ForStrip(
                 average[0], average[1], average[2],
                 Interlocked.Increment(ref _publishGeneration)));
@@ -849,6 +978,15 @@ namespace Service
                     if (!TryIssue(session, retryPlain, retryKind, retryPlain: retryPlain)) return;
                     session.RetryPlain = null;
                     session.RetryKind = null;
+                    continue;
+                }
+
+                // A live brightness change (v1.15.0, UpdateLiveSettings) goes out
+                // ahead of the session's remaining one-shots and of colour, with
+                // the same abandoned-write retry as a session one-shot.
+                if (_liveOneShots.TryDequeue(out var live))
+                {
+                    if (!TryIssue(session, live.Plain, live.Kind, retryPlain: live.Plain)) return;
                     continue;
                 }
 
