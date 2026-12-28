@@ -1,6 +1,6 @@
 // Diagnostics: whether this TV supports hardware capture and what its video processor reports,
-// the capture delay (set-capture: OK, then ◀ ▶), a live preview of the captured colors with the test patterns, what the outputs (controllers,
-// HyperHDR) report, the settings warnings, and a QR code that opens a pre-filled TV
+// the capture delay (set-capture: OK, then ◀ ▶), a live preview of the captured colors with the test patterns, what the Govee output
+// reports, the settings warnings, and a QR code that opens a pre-filled TV
 // compatibility report on GitHub. ▲▼ move between the sections and
 // scroll a section that is taller than the screen; ◀ goes to the rail.
 //
@@ -11,10 +11,9 @@ import { Button, Card, CheckIcon, ErrorIcon, KeyHint, LivePreview, PulseIcon, St
 import type { CaptureSettingsStatus, CaptureStatus, HwCondition, ServiceStatus } from '@ambilight/protocol';
 import type { ComponentChildren } from 'preact';
 import { useEffect, useMemo, useRef, useState } from 'preact/hooks';
-import type { Controller } from '../controllers';
 import type { ServiceLink } from '../data';
 import { qrEncode } from '../qr';
-import { allReadsFail, controllerRow, controllerTitle, fps, goveeRow, hyperHdrRow, live, noPicture, noPictureText, software, softwareName, stalled, videoPlane } from '../status';
+import { allReadsFail, fps, goveeRow, live, noPicture, noPictureText, software, softwareName, stalled, videoPlane } from '../status';
 import { Footer } from '../components/Footer';
 import type { ScreenProps } from './types';
 import './diagnostics.css';
@@ -122,18 +121,6 @@ function reportUrl(model: string | null, res: string | null, log: string): strin
 
 // ---------------------------------------------------------------- formatting
 
-const kb = (bytes: number) => `${Math.round(bytes / 1024)} KB`;
-
-function duration(s: number): string {
-  const d = Math.floor(s / 86400), h = Math.floor((s % 86400) / 3600), m = Math.floor((s % 3600) / 60);
-  return d ? `${d} d ${h} h` : h ? `${h} h ${m} min` : `${m} min ${s % 60} s`;
-}
-
-function since(ms: number): string {
-  if (ms < 0) return 'none yet';
-  return ms < 1000 ? `${ms} ms ago` : `${Math.round(ms / 1000)} s ago`;
-}
-
 // ---------------------------------------------------------------- view
 
 export type Section = 'tv' | 'timing' | 'settings' | 'preview' | 'outputs' | 'report';
@@ -147,17 +134,12 @@ interface Props extends ScreenProps {
 }
 
 export function Diagnostics(p: Props) {
-  const { link, controllers, backend } = p;
+  const { link, backend } = p;
   const status = link.kind === 'up' ? link.status : null;
   const c = status?.capture;
   const hw = c?.hw;
   const model = backend.platform.modelName();
   const app = backend.platform.appVersion();
-  const lead = controllers.find((x) => x.config)?.config;
-
-  // The status before this one: controllerRow tells "sending" from a growing framesSent.
-  const hist = useRef<{ cur: ServiceStatus | null; prev: ServiceStatus | null }>({ cur: null, prev: null });
-  if (hist.current.cur !== status) hist.current = { cur: status, prev: hist.current.cur };
 
   // ---------------------------------------------------------------- capture delay
   const cs = status?.captureSettings;
@@ -260,7 +242,7 @@ export function Diagnostics(p: Props) {
       <header class="header">
         <div class="header-titles">
           <h1>Diagnostics</h1>
-          <p class="subtitle">What this TV’s hardware reports, and what the outputs report back</p>
+          <p class="subtitle">What this TV’s hardware reports, and what the Govee output reports back</p>
         </div>
       </header>
 
@@ -308,10 +290,10 @@ export function Diagnostics(p: Props) {
         <div class="diag-col">
           <div data-section="preview">
             <Card label="Live preview" focused={f('preview')} class="diag-preview">
-              <LivePreview rgb={c?.rgb} h={c?.h} v={c?.v} live={!!c && live(c)} config={lead} width={420} />
+              <LivePreview rgb={c?.rgb} h={c?.h} v={c?.v} live={!!c && live(c)} width={420} />
               <div class="diag-preview-text">
                 <h2>Live preview</h2>
-                <p class="diag-muted">Inner bands: what the TV samples. Dots: what the {lead ? `${lead.num_leds} ` : ''}LEDs show.</p>
+                <p class="diag-muted">Inner bands: what the TV samples. Dots: what the lamp’s segments show.</p>
                 {c && videoPlane(c) && <p class="diag-muted">Software capture sees only video: this screen and the test patterns stay dark.</p>}
                 <span class="ui-num diag-fps">{c && live(c) ? `${fps(c)} fps` : '—'}</span>
                 <Button tabIndex={-1} focused={f('preview')}>Test pattern</Button>
@@ -321,7 +303,7 @@ export function Diagnostics(p: Props) {
 
           <div data-section="outputs">
             <Card title="Outputs" focused={f('outputs')}>
-              <Outputs link={link} controllers={controllers} prev={hist.current.prev} />
+              <Outputs link={link} />
             </Card>
           </div>
 
@@ -408,55 +390,13 @@ function Facts({ rows }: { rows: Fact[] }) {
   );
 }
 
-function Outputs({ link, controllers, prev }: { link: ServiceLink; controllers: Controller[]; prev: ServiceStatus | null }) {
+function Outputs({ link }: { link: ServiceLink }) {
   const status = link.kind === 'up' ? link.status : null;
-  const esp = status?.esp32;
-  // As on Home: the listed hosts; while none is listed, the ones lost in this session.
-  const listed = !esp?.enabled ? [] : controllers.filter((x) => x.present === esp.hosts.length > 0);
-  const hh = status?.hyperhdr;
-  const hrow = hyperHdrRow(link);
   const gov = status?.govee;
   const grow = goveeRow(link);
 
   return (
     <StatusList label="Outputs">
-      {!esp ? <StatusLine tone="off" title="LED controller" detail="—" value="—" />
-        : !esp.enabled ? <StatusLine tone="off" title="LED controllers" detail="Turned off in the output settings" value="Off" />
-          : !listed.length ? <StatusLine tone="warn" title="LED controller" detail="Searching the network" value="Not found" /> : null}
-      {listed.map((x, i) => {
-        const row = controllerRow(x, controllerTitle(i, listed.length), status, prev);
-        const m = x.metrics;
-        return (
-          <div key={x.host} class="diag-output">
-            <StatusLine tone={row.tone} title={row.title} detail={row.detail} value={row.value} />
-            <Facts rows={[
-              ['Firmware', x.status ? `${x.status.version} · ${x.status.mode === 'AP' ? 'setup hotspot' : `Wi-Fi ${x.status.ssid} ${x.status.rssi} dBm`}` : '—'],
-              ['Uptime', m ? duration(m.uptime_s) : '—'],
-              ['Heap', m ? `${kb(m.heap_free)} free · lowest ${kb(m.heap_min)} · of ${kb(m.heap_total)}` : '—'],
-              ['Frames received', m ? `${m.frames_rx} · last ${since(m.last_frame_ms)}` : '—'],
-              ...(x.error ? [['Last error', <span class="diag-bad diag-wrap">{x.error}</span>] as Fact] : []),
-            ]} />
-          </div>
-        );
-      })}
-      {esp?.enabled && (
-        <div class="diag-output">
-          <Facts rows={[
-            ['TV sent', `${esp.framesSent} frames · ${esp.sendErrors} failed`],
-            ...(esp.lastError ? [['Send error', <span class="diag-bad diag-wrap">{esp.lastError}</span>] as Fact] : []),
-          ]} />
-        </div>
-      )}
-      <div class="diag-output">
-        <StatusLine tone={hrow.tone} title={hrow.title} detail={hrow.detail} value={hrow.value} />
-        {hh?.enabled && (
-          <Facts rows={[
-            ['Connection', hh.connected ? 'open' : 'closed'],
-            ['Replies', String(hh.replies)],
-            ...(hh.lastError ? [['Last error', <span class="diag-bad diag-wrap">{hh.lastError}</span>] as Fact] : []),
-          ]} />
-        )}
-      </div>
       <div class="diag-output">
         <StatusLine tone={grow.tone} title={grow.title} detail={grow.detail} value={grow.value} />
         {gov?.enabled && (
