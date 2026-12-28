@@ -243,54 +243,108 @@ namespace Service
             && Math.Abs(ab - b) <= _tolerance;
     }
 
-    // The paint planner (v1.14.0): the zone planner for the protocol's
-    // PAINT frames (GoveeProtocol.PaintPage — 0x15 sub-op 4, four
-    // segments' exact colours per frame, paged). It replaces the masked
-    // planner above in the writer's zone path; the masked planner stays
-    // in the tree, tested, as the documented fallback if the H6098's
+    // The paint planner (v1.14.0; COMPLETE SETS since v1.14.1): the
+    // zone planner for the protocol's PAINT frames
+    // (GoveeProtocol.PaintPage — 0x15 sub-op 4, four segments' exact
+    // colours per frame, paged). It replaced the masked planner above
+    // in the writer's zone path; the masked planner stays in the
+    // tree, tested, as the documented fallback if the H6098's
     // firmware rejects or misreads sub-op 4 (reverting is one
     // construction site: GoveeBleOutput.BeginSession).
     //
     // Why paint: a masked repaint costs one frame per colour GROUP —
     // a handful on a gradient, up to 14 on a busy frame — and under
-    // the v1.13.0 rate cap those frames spread across slots, so a full
-    // repaint took ~a second at the achieved rate and Dalton's wheel
-    // test "doesnt even change colors now": the strip showed a
+    // the v1.13.0 rate cap those frames spread across slots, so a
+    // full repaint took ~a second at the achieved rate and Dalton's
+    // wheel test "doesnt even change colors now": the strip showed a
     // smeared average of where the picture had been. A paint repaint
-    // is ALWAYS PageCount frames (4 for 14 segments), whatever the
+    // is always PageCount frames (4 for 14 segments), whatever the
     // picture, so a repaint's cost is fixed and small. The external
     // evidence (theoryofchao/govee-tv-backlight-sync, findings.md,
     // H2A41): one paint command per four segments updates the whole
     // strip in 4 messages, and sending one colour at a time was
     // slower.
     //
-    // The delta discipline is the masked planner's, at PAGE level: a
-    // page is planned only when one of its segments is unknown or
-    // differs from its committed colour by more than the tolerance
-    // (the same 5 — the capture noise floor argument in GoveeZonePlanner
-    // is unchanged), and a committed page records the exact per-segment
-    // colours it carried (paint has no representative colour: every
-    // segment gets its own target, so the commit is the page's slice
-    // of the target array). Commit protocol matches: Plan() computes,
-    // the caller commits each page it issued, and an abandoned page is
-    // Uncommit()ed back to unknown so the next Plan resends it whole.
+    // v1.14.1 — complete sets only. v1.14.0 planned at PAGE level: a
+    // page was resent when one of its segments moved past the
+    // tolerance, so on near-static content the lamp received partial
+    // sequences — a lone page, two pages, pages drawn from different
+    // snapshots across passes, a heartbeat able to land between two
+    // pages of one repaint, and sessions that ended mid-set. The
+    // first night's sessions split on exactly that line (Dalton's
+    // log, 2026-12-28): the 04:33 session ran a hue sweep — every
+    // page dirty every repaint, so every emission happened to be a
+    // complete set — and was flawless (~1,470 writes, writeAvgMs 2,
+    // zero disconnects, Dalton: "almost 1:1"); the later sessions
+    // ran on near-static content and degenerated (a silent process
+    // death at 04:52:05; from 04:54:04 a wedge storm — colour AND
+    // heartbeat writes abandoning every few seconds, writeAvgMs 25 —
+    // that reconnects did not cure), while a masked build (v1.13.0)
+    // against the same lamp minutes later was clean. The reference
+    // implementation's paint loop (theoryofchao's SyncService.follow)
+    // never emits a partial sequence either: its dirty pages go out
+    // back-to-back in one pass, in page order, each write awaited to
+    // completion, nothing interleaved inside a repaint — and its
+    // failure path (drop, reconnect, repaint everything) treats an
+    // interrupted sequence as a dead link. The model that fits every
+    // observation: the lamp assembles a repaint from a page SEQUENCE,
+    // and a sequence left incomplete — by a partial plan or an
+    // ungraceful session end — leaves the assembler waiting, which
+    // poisons the next session's paint writes (they stop completing:
+    // the abandon storm, heartbeats included, because the write
+    // queue is shared), while masked frames never engage the
+    // assembler. GOVEE_NOTES (v1.14.1) has the full investigation,
+    // including what the crash audit did NOT find.
     //
-    // Full refresh: every FullRefreshMs every page is replanned. The
-    // masked planner approximates this (its refresh groups can lose
-    // unchanged members to a replan's delta test); this planner keeps
-    // a pending-refresh bit per page instead — set for all pages when
-    // the refresh falls due, cleared per page as it commits — so a
-    // refresh genuinely repaints every page across the passes it
-    // takes, which is the repair the refresh exists for (a frame the
-    // stack accepts but the lamp drops, a poke from the Govee app).
+    // So the unit of emission is the SET:
+    //   * Trigger: any segment unknown, or differing from its
+    //     committed colour by more than the tolerance (the same 5 —
+    //     the capture noise floor argument in GoveeZonePlanner is
+    //     unchanged), or the full-refresh cadence falling due. When
+    //     nothing changed, nothing is emitted: the delta test moved
+    //     from page level to REPAINT level, so a still scene still
+    //     settles to zero writes.
+    //   * A triggered plan LATCHES a set: a snapshot of the current
+    //     targets with every page owed. Plan returns the set's
+    //     remaining pages in page order, always from the snapshot —
+    //     a newer target arriving mid-set does not rewrite the set
+    //     being emitted; it is judged again once the set completes.
+    //   * An abandoned page ABORTS the set (Uncommit): the next plan
+    //     starts a fresh, complete set from the newest targets, so
+    //     after any mid-set failure the next thing the lamp sees is
+    //     a whole sequence, never a resumption.
+    //   * Full refresh: a set IS a full repaint, so the cadence is
+    //     simply "a set at least every FullRefreshMs" — a set
+    //     latched for any reason restarts the clock.
+    //
+    // The session-start reset: a fresh planner owes a reset
+    // (ResetOwed) — one masked whole-strip frame the WRITER sends
+    // before the session's first set (see GoveeBleOutput's drain),
+    // so the lamp's segment state starts every session from the
+    // masked path and any assembler state a previous session left
+    // behind is superseded by a frame outside the page protocol.
+    // Plan returns nothing while the reset is owed, which makes
+    // "the reset precedes the first set" a property of this class,
+    // not a hope about the writer. The writer records the reset by
+    // calling CommitUniform with the colour it carried: the frame
+    // paints every segment that colour, so the reset IS a uniform
+    // commit, and it clears the debt.
+    //
+    // Commit protocol, as with the masked planner: Plan() computes,
+    // the caller commits each page it issued (Commit records the
+    // exact per-segment colours the page carried — paint has no
+    // representative colour), and an abandoned page is Uncommit()ed
+    // back to unknown so the next Plan resends it — as part of a
+    // fresh set, per the abort rule above.
     //
     // Pages partition the strip-order segment array consecutively:
     // page 0 = segments 0–3, page 1 = 4–7, page 2 = 8–11, page 3 =
-    // 12–13 on the 14-segment layout — the partition PaintPage's frame
-    // layout assumes, applied to the array AFTER GoveeZoneMap has
-    // translated capture points into strip segments (the same array
-    // the masked planner consumes). The hardware split test (left
-    // red / right blue) is what verifies the partition on the lamp.
+    // 12–13 on the 14-segment layout — the partition PaintPage's
+    // frame layout assumes, applied to the array AFTER GoveeZoneMap
+    // has translated capture points into strip segments (the same
+    // array the masked planner consumes). The hardware split test
+    // (left red / right blue) is what verifies the partition on the
+    // lamp.
     sealed class GoveePaintPlanner
     {
         public const int ColourTolerance = GoveeZonePlanner.ColourTolerance;
@@ -303,7 +357,10 @@ namespace Service
         private readonly byte[] _lastSent;   // the colour the lamp was last told, per segment
         private readonly bool[] _known;      // false until a segment's first committed write
         private long _lastFullTicks = long.MinValue;
-        private ulong _refreshPending;       // one bit per page still owed by the current full refresh
+        private byte[] _setSnapshot;         // the latched set's target array; null: no set being emitted
+        private ulong _setOwed;              // one bit per page of the latched set not yet committed
+        private bool _setStarted;            // a set latched since the last TakeSetStarted
+        private bool _resetOwed = true;      // the session-start masked reset has not been recorded
 
         public GoveePaintPlanner(int segmentCount, int tolerance, int fullRefreshMs)
         {
@@ -320,6 +377,26 @@ namespace Service
 
         public int PageCount => (_segmentCount + SegmentsPerPage - 1) / SegmentsPerPage;
 
+        // True from construction (and from Reset) until the writer
+        // records the session-start masked reset via CommitUniform.
+        // While it is set, Plan emits nothing: no paint page of a
+        // session can precede its reset.
+        public bool ResetOwed => _resetOwed;
+
+        // True while a latched set still has pages to emit. The
+        // writer keeps a set's pages uninterrupted (the heartbeat
+        // waits for the set boundary) while this holds.
+        public bool SetInProgress => _setSnapshot != null;
+
+        // True exactly once per latched set: the writer counts
+        // session repaints for the status line from this.
+        public bool TakeSetStarted()
+        {
+            bool started = _setStarted;
+            _setStarted = false;
+            return started;
+        }
+
         // The segment bitmask a page paints — the rollback descriptor
         // the writer records for a paint write (see GoveeBleOutput's
         // TryIssue): Uncommit of exactly these bits resends the page.
@@ -333,50 +410,51 @@ namespace Service
             return mask;
         }
 
-        // Forget everything sent: the next Plan repaints every page.
-        // Called on every (re)connect — a new session starts from an
-        // unknown strip state (the planner is per-session; Reset is
-        // the contract parity point with GoveeZonePlanner).
+        // Forget everything sent: the next Plan repaints every page —
+        // once the reset is recorded again. Called on every
+        // (re)connect — a new session starts from an unknown strip
+        // state (the planner is per-session; Reset is the contract
+        // parity point with GoveeZonePlanner).
         public void Reset()
         {
             Array.Clear(_known, 0, _known.Length);
-            _refreshPending = 0;
             _lastFullTicks = long.MinValue;
+            _setSnapshot = null;
+            _setOwed = 0;
+            _setStarted = false;
+            _resetOwed = true;
         }
 
-        // The paint pages to write for these per-segment target colours
-        // (segment order, 3 bytes each), in page order. Each entry is a
-        // page index and that page's slice of the target array (its
-        // segments' exact colours — SegmentsPerPage × 3 bytes, fewer
-        // on the last page). Empty when nothing changed and no full
-        // refresh is owed.
+        // The paint pages to write for these per-segment target
+        // colours (segment order, 3 bytes each): either the remaining
+        // pages of the set being emitted (from its latched snapshot,
+        // in page order), a freshly latched set (every page, in page
+        // order), or nothing — when the session-start reset is still
+        // owed, or when no segment differs past the tolerance and no
+        // full refresh is due. A set's pages are never mixed with a
+        // newer target array: mid-set, the targets argument is not
+        // consulted at all.
         public (int Page, byte[] Rgb)[] Plan(byte[] targetRgb, long nowTicks)
         {
             if (targetRgb == null || targetRgb.Length != _segmentCount * 3)
                 throw new ArgumentException($"expected {_segmentCount * 3} target bytes", nameof(targetRgb));
-            if (_lastFullTicks == long.MinValue || nowTicks - _lastFullTicks >= _fullRefreshMs)
-            {
-                _lastFullTicks = nowTicks;
-                _refreshPending = (1UL << PageCount) - 1UL;   // PageCount ≤ 14 (56 segments max)
-            }
-            var pages = new List<(int Page, byte[] Rgb)>();
-            for (int p = 0; p < PageCount; p++)
-            {
-                bool owed = (_refreshPending & (1UL << p)) != 0;
-                if (!owed && !PageDiffers(p, targetRgb)) continue;
-                int first = p * SegmentsPerPage;
-                int count = Math.Min(SegmentsPerPage, _segmentCount - first);
-                var rgb = new byte[count * 3];
-                Array.Copy(targetRgb, first * 3, rgb, 0, rgb.Length);
-                pages.Add((p, rgb));
-            }
-            return pages.ToArray();
+            if (_resetOwed) return Array.Empty<(int Page, byte[] Rgb)>();
+            if (_setSnapshot != null) return RemainingPages();
+            bool refreshDue = _lastFullTicks == long.MinValue || nowTicks - _lastFullTicks >= _fullRefreshMs;
+            if (!refreshDue && !AnyPageDiffers(targetRgb)) return Array.Empty<(int Page, byte[] Rgb)>();
+            _setSnapshot = (byte[])targetRgb.Clone();
+            _setOwed = (1UL << PageCount) - 1UL;   // PageCount ≤ 14 (56 segments max)
+            _lastFullTicks = nowTicks;
+            _setStarted = true;
+            return RemainingPages();
         }
 
         // Record that a paint frame for this page was handed to the
         // stack carrying exactly these segment colours (the page's
-        // slice of the target array, as Plan returned it): the page's
-        // segments now show them, and the page's refresh debt is paid.
+        // slice of the latched set, as Plan returned it): the page's
+        // segments now show them, and the page is no longer owed by
+        // the set being emitted — whose last owed page completing
+        // ends the set.
         public void Commit(int page, byte[] rgb)
         {
             if (page < 0 || page >= PageCount) throw new ArgumentOutOfRangeException(nameof(page));
@@ -392,14 +470,21 @@ namespace Service
                 _lastSent[3 * s + 2] = rgb[3 * i + 2];
                 _known[s] = true;
             }
-            _refreshPending &= ~(1UL << page);
+            if (_setSnapshot != null)
+            {
+                _setOwed &= ~(1UL << page);
+                if (_setOwed == 0) _setSnapshot = null;
+            }
         }
 
         // Record a whole-strip paint (the fallback path's frame, which
         // tells every segment one colour) in this planner's books — the
         // parity of GoveeZonePlanner.Commit with an all-segments mask:
-        // every segment now shows (r, g, b), and no page owes a refresh
-        // it has not been given the chance to need again.
+        // every segment now shows (r, g, b). A uniform frame also ends
+        // any set being emitted (the lamp no longer shows the set's
+        // snapshot anywhere) and records the session-start reset when
+        // it is the reset's frame: the reset IS a whole-strip masked
+        // frame, so its commit is this call with the colour it carried.
         public void CommitUniform(byte r, byte g, byte b)
         {
             for (int s = 0; s < _segmentCount; s++)
@@ -409,14 +494,20 @@ namespace Service
                 _lastSent[3 * s + 2] = b;
                 _known[s] = true;
             }
-            _refreshPending = 0;
+            _setSnapshot = null;
+            _setOwed = 0;
+            _resetOwed = false;
         }
 
         // Roll a commit back to unknown (v1.11.0 semantics, shared with
         // the masked planner): the write that carried these segments
         // was abandoned, so they must be planned again. The writer
-        // passes a paint write's PageMask (the whole page resends) or,
-        // for an abandoned whole-strip paint, the all-segments mask.
+        // passes a paint write's PageMask or, for an abandoned
+        // whole-strip paint, the all-segments mask. An abandon also
+        // ABORTS any set being emitted: the lamp may be holding a
+        // partial sequence, and the next plan must be a fresh complete
+        // set from the newest targets, never a resumption of the
+        // aborted one.
         public void Uncommit(ulong segmentMask)
         {
             for (int s = 0; s < _segmentCount; s++)
@@ -424,6 +515,30 @@ namespace Service
                 if ((segmentMask & (1UL << s)) == 0) continue;
                 _known[s] = false;
             }
+            _setSnapshot = null;
+            _setOwed = 0;
+        }
+
+        private (int Page, byte[] Rgb)[] RemainingPages()
+        {
+            var pages = new List<(int Page, byte[] Rgb)>();
+            for (int p = 0; p < PageCount; p++)
+            {
+                if ((_setOwed & (1UL << p)) == 0) continue;
+                int first = p * SegmentsPerPage;
+                int count = Math.Min(SegmentsPerPage, _segmentCount - first);
+                var rgb = new byte[count * 3];
+                Array.Copy(_setSnapshot, first * 3, rgb, 0, rgb.Length);
+                pages.Add((p, rgb));
+            }
+            return pages.ToArray();
+        }
+
+        private bool AnyPageDiffers(byte[] targetRgb)
+        {
+            for (int p = 0; p < PageCount; p++)
+                if (PageDiffers(p, targetRgb)) return true;
+            return false;
         }
 
         private bool PageDiffers(int page, byte[] targetRgb)
