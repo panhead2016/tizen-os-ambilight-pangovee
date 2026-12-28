@@ -1410,3 +1410,111 @@ https://github.com/panhead2016/tizen-os-ambilight-pangovee/actions/runs/52253431
 service), log receiver running, bright video — then read the drop
 count, the freeze length by feel, and the kind tag on each
 `GoveeDisconnected` line.
+
+## v1.9.0 smoothness (2026-12-28)
+
+v1.8.2's zones were correct but rationed, and Dalton's verdict on a
+sweeping-colour test video was "horrible lag". The log convicts the
+rationing, not the link: while `SideColors` swung yellow/green →
+red/purple, the `GoveeStatus` frame counter advanced only ~1.3–1.7
+frames/s (17→56→120 across ~30 s windows). Two brakes in the zone path
+produced that rate: the **200 ms zone tick** (5 Hz against the
+capture's ~7 fps — and the counter only counts ticks that wrote) and
+the **>16/channel delta tolerance**, which makes a smooth sweep move
+each segment in coarse steps a few times a second. The strip trailed
+and stepped because it was *told* to, a few counts at a time.
+
+**Why the brakes come off: the stall is load-independent.** Three
+builds, three write profiles, the same ~1 stall/minute:
+
+- v1.7.1 — sustained ~7.5 writes/s, no pacing: stalls ~1/min.
+- v1.8.0 — sparse delta-only writes (long stretches of near-zero
+  load): stalls ~1/min (01:18:25, 01:19:39, 01:20:36).
+- v1.8.2 — paced writes (40 ms floor) + the 1.5 s bound: stalled
+  again, and the new kind tag caught it —
+  `GATT write (colour) did not complete within 1500 ms` at 02:12:37.
+
+Write rate, write spacing and write patience have all been varied;
+the stall rate has not moved. Rationing writes therefore buys no
+stability, so v1.9.0 spends them on smoothness instead. The 1500 ms
+bounded wait and the 10 s watchdog stay exactly as they were — they
+are the safety net, and the net is what a stall costs now (~1.5 s +
+reconnect), not a reason to starve the picture.
+
+### The changes (Govee zone path only)
+
+1. **No zone tick.** The worker plans every offered capture frame
+   (~7 Hz). The peek-and-wait block and `_nextZoneTicks` are gone;
+   the loop takes the mailbox directly. Latest-only coalescing is
+   unchanged in kind — the mailbox still holds exactly one frame, so
+   if writes are draining a previous frame's groups, the frames
+   offered meanwhile collapse into the newest one; nothing stale is
+   ever queued.
+2. **Delta tolerance 16 → 5** (`GoveeZonePlanner.ColourTolerance`).
+   ~2% of full scale. The capture's block means jitter a few counts
+   peak-to-peak on a still picture, so 5 stays above the noise floor
+   (a still scene still settles to near-zero writes), while a sweep
+   crosses 5 counts early and often — each segment resends as its
+   target travels, streaming near-continuously instead of lurching
+   every >16 counts. The comparison is still against the committed
+   representative, so grouped segments cannot drift from what was
+   actually sent. Grouping itself is unchanged (targets within the
+   tolerance of a group's first member share one masked frame), so a
+   full-screen colour change is still one write.
+3. **Write pacing 40 ms → 25 ms** (the floor stays — see the budget).
+   At 40 ms the cap was 25 writes/s, *below* a fast sweep's
+   legitimate demand, so the pacing itself would have throttled the
+   smoothness this build exists to create.
+4. **Unchanged:** the 5 s full refresh, planner reset on (re)connect,
+   the whole-strip fallback for non-14 segment counts, the 2 s
+   heartbeat, the encrypted session, the watchdog, the honest-status
+   UI, and the slow-write telemetry. No new status field: the
+   retest reads the send rate straight off the existing `frames`
+   counter's delta between `GoveeStatus` lines.
+
+### The frame budget
+
+- Plan rate: ≤ ~7 ticks/s (one per offered capture frame).
+- Per tick: one masked frame per colour group. A still scene: 0.
+  A fast sweep: the 14 targets spread along the sweep; at tolerance
+  5, groups run ~2 segments deep, so ~3–6 groups/tick typical,
+  14 singleton groups pathological.
+- Write rate: typical sweep ≈ 7 × (3–6) ≈ **20–40 writes/s**;
+  the 25 ms pacing caps the wire at **40 writes/s**, above the
+  typical load, so pacing does not throttle real sweeps. A
+  pathological 14-group tick spreads over ≥ 14 × 25 ms = 350 ms;
+  while it drains, newer frames coalesce in the mailbox, so the
+  effective plan rate self-throttles toward ~3/s on adversarial
+  content rather than queueing stale colours. Heartbeat adds
+  0.5 writes/s. Healthy writes complete in milliseconds (the 1 s
+  slow-write threshold has still never logged a completion), so the
+  pacing gap, not the write itself, sets the burst span: a typical
+  4-group tick lands within ~100 ms of its capture frame.
+
+### Tests
+
+`GoveeZonesTests.cs` re-derived for tolerance 5: the boundary checks
+were already symbolic in `ColourTolerance` (exactly the tolerance is
+not resent; one count more is); the grouping vectors were re-derived
+(segment 1 at diffs (4,3,0) from the representative groups with it;
+a target 20 counts away starts its own group); three new **sweep**
+checks pin the streaming semantics — stepping one segment's target
+by tolerance+1 per plan resends exactly that segment, three steps
+running, each judged against the last committed colour. Local
+validation before pushing: API6 check build 0 warnings / 0 errors
+(warnaserror); full test suite ALL TESTS PASSED; sync-versions
+`--check` clean. The TV app is untouched in this build.
+
+### What the retest should show
+
+Install v1.9.0 (restarts the service), log receiver running, play the
+sweeping-colour test video for a few minutes. Expect: the
+`GoveeStatus` frame counter advancing by **several frames per
+second** during the sweep (against v1.8.2's ~1.3–1.7/s), and the
+strip tracking the sweep without visible stepping or trailing.
+Still scenes should still settle (the counter crawling, not racing).
+The stall may still occur ~1/min — nothing here claims otherwise;
+its cost is unchanged (~1.5 s + reconnect, kind-tagged in the log).
+If the strip now flickers on still scenes, the tolerance is under
+the capture's real jitter and the number to revisit is 5, upward by
+a count or two — the log's still-scene send rate will say so.
