@@ -27,6 +27,7 @@ namespace Service
             LazyLoadTests();   // first: before anything else touches Google.FlatBuffers
             EdgeImageTests();
             ProtocolTests();
+            GoveeCryptoTests();
             ConfigTests();
             CommandConfigTests();
             SavedConfigTests();
