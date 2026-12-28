@@ -223,7 +223,7 @@ export function createMock(state: MockState, preset: MockOutputs = readMockOutpu
       hyperhdr: hyperHdr(now),
       // A service older than 1.6.0 has no govee section; the preview's old-service mode omits it too.
       ...(oldService ? {} : {
-        govee: { enabled: true, target: 'Govee_H6098', deviceName: 'Govee_H6098_ABCD', deviceAddress: 'AA:BB:CC:DD:AB:CD', connected: true, session: 'aes_rc4_psk' as const, zones: 14, framesSent, writeErrors: 0, notifications: framesSent, lastError: null },
+        govee: { enabled: true, target: 'Govee_H6098', deviceName: 'Govee_H6098_ABCD', deviceAddress: 'AA:BB:CC:DD:AB:CD', connected: true, session: 'aes_rc4_psk' as const, zones: 14, stateSince: now, framesSent, writeErrors: 0, notifications: framesSent, lastError: null },
       }),
       outputs: { ...outputs, esp32: { ...outputs.esp32 }, hyperhdr: { ...outputs.hyperhdr } },
       configWarnings: [],
