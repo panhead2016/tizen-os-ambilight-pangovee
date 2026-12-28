@@ -1814,3 +1814,188 @@ goal's `files/` folder. Next step is Dalton's: install v1.10.1
 test video — then read the first minute for a wedge storm that
 should no longer exist, the `GoveeStatus` write figures, and the
 tracking by eye.
+
+## v1.11.0 abandon wedges (2026-12-28)
+
+Every build of the encrypted era died the same death, and v1.11.0 is
+the build that stops avenging it. The premise the whole wedge policy
+rested on — one stuck write means a dead session — was measured to
+death over one night and found false: the wedge is per-write
+roulette on this Tizen stack, the lamp is innocent, and every
+reconnect was self-inflicted. This build makes wedged writes free:
+the writer abandons them in place and carries on; the session is
+judged only by the lamp.
+
+### The measurement (full-night log analysis, all builds, Dalton's TV)
+
+Drops per build: **v1.7.1: 5, v1.8.0: 3, v1.8.1: 3, v1.8.2: 1,
+v1.9.0: 2, v1.10.0: 6, v1.10.1: 4 (in 44 s)**. Every drop in the
+encrypted era is the same event — one colour write not completing
+within the bound — and the rate tracks the WRITE count, not the
+scheduling:
+
+- v1.10.0 stormed during its high-rate opening (sweep + full paint,
+  ~30–47 writes/s), then ran 02:37:51→02:46:52 — **nine minutes,
+  zero drops** — at ~1 write/s (static content: heartbeats + the 5 s
+  refresh), then dropped again when the sweep restarted.
+- Serial (v1.10.1) vs overlapped (v1.10.0), paced vs unpaced, 1.5 s
+  vs 6 s bounds: the wedge rate per write does not move. The model
+  that fits every build: **each write independently has ~0.1–0.3%
+  chance of never completing (≈1 wedge per 300–900 writes)**.
+- Writes that complete do so in ~3 ms (v1.10.0's telemetry:
+  writeAvgMs=3). The lamp keeps acking around wedges — ack ages stay
+  in the tens of ms during active sessions — and only drops the link
+  when traffic STOPS entirely for ~10 s (the v1.7.0 lesson). Nothing
+  about a wedge implicates the lamp or the link.
+
+### The redesign (writer path; v1.10.x architecture retained)
+
+1. **Abandon, don't drop.** The writer's reap
+   (`GoveeWriteTracker.TryAbandon`) now REMOVES a write outstanding
+   past the existing 1500 ms bound and hands back the rollback
+   descriptor recorded at issue (kind, segment mask, strip
+   generation, one-shot frame). The writer frees the slot, logs
+   **`GoveeWriteAbandoned`** (kind + outstanding ms + the guard's
+   counts), rolls the commit back — zones: `GoveeZonePlanner.
+   Uncommit(mask)` returns the carried segments to unknown, so the
+   next plan resends them; whole-strip: the paint's generation is
+   unmarked, so the current state repaints — and CONTINUES the
+   session. A wedged write costs one missed frame-group (~one plan
+   cycle to repair), nothing more. The abandoned task is never
+   awaited again; `TryIssue`'s existing continuation
+   (`OnWriteCompleted`) now branches on the tracker's answer: an id
+   with no entry is a late finish of an abandoned write — its fault
+   is observed (no unobserved-exception noise) and the completion is
+   swallowed whole: no stats (its "latency" would be fiction), no
+   progress, no failure signal, no slot freed twice.
+2. **The link is judged only by the lamp.** With the wedge gone from
+   the failure path, session death requires traffic evidence: the
+   watchdog trips when NO notification and NO write completion has
+   arrived for its threshold — which is what its progress definition
+   already was (Record is only ever called for a notification or a
+   completed write); v1.11.0 changes its ROLE, not its inputs, and
+   its Drop reason now says so (`no lamp traffic for {stallMs} ms
+   (last progress: {kind})`, surfaced on the `GoveeDisconnected`
+   line). The GATT `ConnectionStateChanged` disconnect path stays as
+   an independent immediate signal, as today. **Threshold stays
+   10 s**: the heartbeat cadence is 2 s (10 s = five missed beats),
+   the lamp itself drops a quiet link at ~10–11 s, so 10 s of total
+   silence means the lamp has given up or is about to; sooner would
+   fire on transient stack slowness (writes have sat outstanding for
+   seconds in healthy sessions), later would only delay the
+   reconnect past the lamp's own patience.
+3. **Cluster guard** (`GoveeAbandonGuard`, per-session, pure +
+   unit-tested): **4 consecutive abandons** with no completion
+   between them → Drop/reconnect immediately, with a distinct reason
+   (`Govee write queue jam: …`). The discriminator is consecutiveness,
+   not rate. In a queue-jam every write wedges, so abandons arrive
+   back-to-back at the 1500 ms bound's cadence and the guard fires
+   ~6 s after the first wedge — ahead of the traffic watchdog, which
+   the jam would trip anyway at 10 s (and which a stray notification
+   could hold off; nothing holds the guard off except a completion,
+   and a completion is exactly what a jam never produces). Under the
+   measured roulette the false-fire probability is ~(1/300)³ ≈
+   4×10⁻⁸ per abandon. The brief's example threshold — >5 abandons
+   in 30 s — was evaluated and rejected as the trigger: at a sweep's
+   ~40 writes/s a 30 s window holds ~1200 writes, the roulette alone
+   expects ~4 abandons in it at the pessimistic rate, and P(≥6) ≈
+   21% per window — it would false-fire on exactly the content the
+   abandon design exists to save. The trailing 30 s window count is
+   still tracked and printed (in the abandon log line and the jam
+   reason), as a rate record, not a trigger.
+4. **Heartbeats** get the same abandon treatment: a wedged beat is
+   abandoned, the next is due 2 s after the previous ISSUE
+   (NextHeartbeatTicks is set at issue, not at completion), so beats
+   keep being attempted at ~2 s spacing while every one wedges. The
+   arithmetic the brief asked to verify: with only heartbeats
+   flowing, beats issue at t, t+2, t+4 and are abandoned at t+1.5,
+   t+3.5, t+5.5 — three consecutive abandoned heartbeats inside
+   ~6 s, while the traffic watchdog (last progress before t) trips
+   at t+10 s: the wedges never trip anything themselves; silence
+   does. In a real jam the cluster guard fires first anyway (~6 s,
+   point 3), because colour writes interleave with the beats and
+   every abandon counts toward the same run.
+5. **One-shots** (power, brightness) are the one write whose loss is
+   not self-correcting — a lost power frame leaves the lamp off for
+   the whole session — so an abandoned one-shot is re-queued and
+   retried ahead of colour (single retry slot on the session;
+   sufficient because MaxWritesInFlight = 1 means at most one
+   one-shot can be awaiting retry, and it is re-issued before any
+   other one-shot can begin). The cluster guard bounds the retry
+   loop: a stack that wedges every one-shot trips the guard in ~6 s
+   and the reconnect re-runs the whole ritual.
+6. **Unchanged:** zones/tolerance 5/pacing 25 ms, the 5 s refresh,
+   the encrypted session, the honest-status UI, the status JSON
+   (no schema change — the abandon count rides the `GoveeStatus` log
+   line, per interval, like the latency stats), and the connect-time
+   synchronous ritual: the CCCD subscribe and the handshake keep
+   their bounded waits and fatal-on-timeout semantics. A session
+   that cannot be ESTABLISHED is a different failure from a write
+   that wedges mid-stream, and it is still treated as one.
+
+`GoveeStatus` gains **`abandons=N`** per 30 s interval (drained from
+`GoveeWriteStats` alongside the latency figures): the retest's key
+number, read against `writes=` — their ratio is the live wedge rate.
+
+### The bounded cost of abandoned tasks
+
+An abandoned write leaves one `Task<bool>` — plus its continuation
+registration — in the stack's hands, un-awaited by us. Worst case by
+the measured rates: a sustained 40 writes/s for an hour is 144,000
+writes; at the pessimistic 1-per-300 wedge rate that is ~480
+abandoned tasks/hour (at 1-per-900, ~160/hour; real content sits far
+below the cap — a static scene writes ~0.5/s, a handful of abandons
+per hour). Each is a small object graph (task + closure + the
+captured session), a few hundred bytes — well under 1 MB/hour at the
+worst bound, and the accumulation is not a new class of leak:
+v1.7.0–v1.10.1 created the same objects on every teardown (each Drop
+abandoned the in-flight task to a disposed client); this build lets
+them accrue at the wedge rate instead of the reconnect rate. No cap
+was added: the only honest cap on abandons per session is a drop
+threshold, which is precisely the cluster guard's job for the
+pathological case. If the stack later completes or faults an
+abandoned task, its continuation runs, finds no tracker entry, and
+the object becomes collectable; a reconnect discards the session the
+closure captures.
+
+### Tests
+
+`GoveeWriterTests.cs` extended in the suite's style: the reap
+(abandon at past-the-bound only — never at exactly the bound; the
+oldest first, one per call; the slot freed; the descriptor's
+kind/mask/generation/retry-frame carried through; a completed write
+can never be abandoned; a late completion finds no entry), the
+stats' abandon drain, and the guard (consecutive accumulation, a
+completion ending the run, the 4th consecutive abandon firing, the
+window ageing out). `GoveeZonesTests.cs`: `Uncommit` — exactly the
+carried segments replan, a recommitted group is stable, uncommitting
+everything repaints everything. `GoveeWatchdogTests.cs`: the traffic
+inputs — a write completion alone and a lamp notification alone each
+keep the session judged alive; silence from both is the only trip.
+Local validation before pushing: API6 check build 0 warnings /
+0 errors (warnaserror); full test suite ALL TESTS PASSED;
+sync-versions `--check` clean. The threading itself — the reap
+racing real completions on the real stack — is hardware-proven only,
+as with every writer build.
+
+### What the retest should show
+
+Install v1.11.0 (restarts the service), log receiver running,
+sweeping-colour test video for several minutes, then a longer
+ordinary watch:
+
+1. **No freeze on a wedge.** `GoveeWriteAbandoned` lines may appear
+   — at the measured rate, roughly one per 300–900 writes (a fast
+   sweep: one per ~10–45 s of full-motion content) — but each costs
+   only its frame-group: the affected segments resend on the next
+   plan, ~140 ms later. The strip never freezes, never re-handshakes.
+2. **No `GoveeDisconnected` for a wedge.** Disconnects should now
+   mean something: the traffic watchdog (`no lamp traffic for …`),
+   a queue jam (the guard's reason), or the link event — each rare
+   and each real.
+3. **The live wedge rate**: `GoveeStatus` `abandons=` against
+   `writes=` per 30 s — expect a ratio at or below ~1/300 during
+   sweeps and ~0 in static scenes.
+4. **The long watch is the real gate** (Dalton's "perfect" bar): a
+   movie-length session with the strip tracking throughout and a log
+   whose only blemishes are isolated `GoveeWriteAbandoned` lines.
