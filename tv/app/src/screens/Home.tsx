@@ -13,7 +13,7 @@ import { LedMode, type ServiceStatus, limits, presetOf, responsePresets } from '
 import type { Backend, ServiceLink } from '../data';
 import { EDGE_LEFT, type FocusGrid, type Key, step } from '../focus';
 import {
-  type Problem, type Row, captureRow, controllerRow, controllerTitle, hyperHdrRow, live,
+  type Problem, type Row, captureRow, controllerRow, controllerTitle, goveeRow, hyperHdrRow, live,
 } from '../status';
 
 /** The screen handles a key: true = consumed, 'rail' = move the focus to the rail. */
@@ -170,6 +170,10 @@ export function Home(p: Props) {
   else if (!esp.enabled) rows.push({ title: 'LED controllers', detail: 'Turned off', value: 'Off', tone: 'off' });
   else if (!listed.length) rows.push({ title: 'LED controller', detail: 'Searching the network', value: 'Not found', tone: 'warn' });
   rows.push(hyperHdrRow(link));
+  // The Govee pill joins the header summary when the output is set up, so
+  // Home carries its state (Connected / Searching / Not connected / Error)
+  // like every other output instead of leaving it to the Outputs screen.
+  if (status?.govee?.enabled) rows.push(goveeRow(link));
 
   const capture = status?.capture;
   const capturing = !!capture && live(capture);
