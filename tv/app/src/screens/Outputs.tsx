@@ -2,6 +2,9 @@
 // controllers the service discovers (UDP) and a HyperHDR server (TCP, host / port / priority).
 // Switches, "Apply and test" and the setup wizard send set-outputs; the service applies it
 // live and saves it on the TV. "Run setup again" opens the wizard over this screen.
+// The third card, the Govee backlight (BLE), is report-only: it is configured in the package
+// file (res/ambilight.json), so it has no switch or fields — it shows the service's govee
+// status section (connection, device, session type, frames sent).
 
 import '@ambilight/ui/tokens.css';
 import { useEffect, useState } from 'preact/hooks';
@@ -11,7 +14,7 @@ import { Footer } from '../components/Footer';
 import { type Controller, unreachable } from '../controllers';
 import type { ServiceLink } from '../data';
 import { EDGE_LEFT, type FocusGrid, step } from '../focus';
-import { controllerRow, controllerTitle, fps } from '../status';
+import { controllerRow, controllerTitle, fps, goveeRow } from '../status';
 import {
   type EditEnd, Field, type FieldId, type HyperHdrDraft, connectionLine, draftDirty, draftOf, fieldOf, outputsWith, settingsOf,
   useLastReply,
@@ -210,6 +213,15 @@ export function Outputs(p: ScreenProps) {
       : !listed.length ? 'Found automatically · searching the network'
         : `Found automatically · ${listed.filter((c) => c.present).length} on this network`;
 
+  const gov = status?.govee;
+  const grow = goveeRow(link);
+  const govSub = !status ? 'The Ambilight service is not running'
+    : !gov ? 'Not in this service build'
+      : !gov.enabled ? 'Off · set in the package file'
+        : gov.connected ? `${gov.deviceName ?? gov.target} · over Bluetooth`
+          : gov.deviceAddress ? `${gov.deviceName ?? gov.target} · over Bluetooth`
+            : `Searching over Bluetooth for ${gov.target}`;
+
   const conn = connectionLine(link, lastReplyAt, watching);
   const testLabel = busy === 'hdr-test' ? 'Applying…' : !hdrOn ? 'Turn on and test' : dirty ? 'Apply and test' : 'Test connection';
 
@@ -218,7 +230,7 @@ export function Outputs(p: ScreenProps) {
       <header class="header">
         <div class="header-titles">
           <h1>Outputs</h1>
-          <p class="subtitle">Where the screen colors go · both can run at the same time</p>
+          <p class="subtitle">Where the screen colors go · all can run at the same time</p>
         </div>
         <div class="out-header-aside">
           <span class="out-chip"><span class="out-chip-check"><CheckIcon size={20} /></span>Changes apply at once, no reinstall</span>
@@ -330,6 +342,53 @@ export function Outputs(p: ScreenProps) {
 
           <p class="out-note bottom">Switched off, the address is kept and nothing is sent to the server. A lower priority number wins over other HyperHDR sources.</p>
         </section>
+
+        <section class="out-card" aria-labelledby="out-gov">
+          <div class="out-card-head">
+            <span class="out-icon"><BulbIcon /></span>
+            <div class="out-card-titles">
+              <h2 id="out-gov">Govee backlight</h2>
+              <span class="out-card-sub">{govSub}</span>
+            </div>
+          </div>
+
+          {!status ? (
+            <div class="out-off">
+              <span class="out-empty-title">Waiting for the service</span>
+              <span class="out-card-sub">The Ambilight service is not running, so there is nothing to report yet.</span>
+            </div>
+          ) : !gov ? (
+            <div class="out-off">
+              <span class="out-empty-title">Not in this build</span>
+              <span class="out-card-sub">This service build has no Govee output. It appears from service 1.6.0 on.</span>
+            </div>
+          ) : !gov.enabled ? (
+            <div class="out-off">
+              <span class="out-empty-title">Switched off</span>
+              <span class="out-card-sub">The Govee output is set in the package file (res/ambilight.json) — it has no switch here.</span>
+            </div>
+          ) : (
+            <>
+              <div class="out-conn" role="status">
+                <StatusDot tone={grow.tone} />
+                <span class="out-conn-text">
+                  <span class={`out-conn-title tone-${grow.tone}`}>{grow.value}</span>
+                  <span class="out-card-sub">{grow.detail}</span>
+                </span>
+              </div>
+              <dl class="out-facts">
+                <div><dt>Device</dt><dd class="ui-num">{gov.deviceName ?? gov.target}</dd></div>
+                <div><dt>Session</dt><dd class="ui-num">{gov.session}</dd></div>
+                <div><dt>Frames sent</dt><dd class="ui-num">{gov.framesSent}</dd></div>
+              </dl>
+              {gov.lastError && <p class="out-error" role="alert">{gov.lastError}</p>}
+            </>
+          )}
+
+          <p class="out-note bottom">{gov?.enabled && gov.session === 'aes_rc4_psk'
+            ? 'The lamp only accepts the encrypted session the Govee Home app uses. The TV speaks it directly — no camera, no phone, no bridge.'
+            : 'Colors go from the TV straight to the lamp over Bluetooth.'}</p>
+        </section>
       </div>
 
       <Footer>
@@ -403,6 +462,12 @@ function Bars({ rssi }: { rssi: number }) {
     </span>
   );
 }
+
+const BulbIcon = () => (
+  <svg width="34" height="34" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+    <path d="M12 2a7 7 0 0 0-4 12.7c.6.5 1 1.4 1 2.3h6c0-.9.4-1.8 1-2.3A7 7 0 0 0 12 2z" /><path d="M9 18h6" /><path d="M10 22h4" />
+  </svg>
+);
 
 const ServerIcon = () => (
   <svg width="34" height="34" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
