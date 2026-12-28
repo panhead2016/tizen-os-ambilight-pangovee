@@ -226,24 +226,19 @@ namespace Service
         }
 
         // The whole reply for the launcher's status panel (StatusPort). version is the package
-        // version (null if it could not be read); a null output writer means that output is
-        // off. outputs is the output configuration in effect (the "outputs" section);
+        // version (null if it could not be read); a null govee writer means the Govee output
+        // is off. outputs is the output configuration in effect (the "outputs" section);
         // captureSettings the capture settings ("captureSettings", left out when null). Their
         // Warnings are the configWarnings.
         public static void WriteService(Utf8JsonWriter w, string version, CaptureStatus capture,
-            Action<Utf8JsonWriter> esp32, Action<Utf8JsonWriter> hyperHdr, OutputConfig outputs,
+            Action<Utf8JsonWriter> govee, OutputConfig outputs,
             CaptureSettings captureSettings = null) =>
-            WriteService(w, version, (Action<Utf8JsonWriter>)capture.WriteJson, esp32, hyperHdr, null, outputs, captureSettings);
-
-        public static void WriteService(Utf8JsonWriter w, string version, Action<Utf8JsonWriter> capture,
-            Action<Utf8JsonWriter> esp32, Action<Utf8JsonWriter> hyperHdr, OutputConfig outputs,
-            CaptureSettings captureSettings = null) =>
-            WriteService(w, version, capture, esp32, hyperHdr, null, outputs, captureSettings);
+            WriteService(w, version, (Action<Utf8JsonWriter>)capture.WriteJson, govee, outputs, captureSettings);
 
         // capture writes the "capture" object (CaptureSources.WriteJson); null: capture isn't set
         // up yet, written as waiting.
         public static void WriteService(Utf8JsonWriter w, string version, Action<Utf8JsonWriter> capture,
-            Action<Utf8JsonWriter> esp32, Action<Utf8JsonWriter> hyperHdr, Action<Utf8JsonWriter> govee, OutputConfig outputs,
+            Action<Utf8JsonWriter> govee, OutputConfig outputs,
             CaptureSettings captureSettings = null)
         {
             w.WriteStartObject();
@@ -255,10 +250,6 @@ namespace Service
                 w.WritePropertyName("captureSettings");
                 captureSettings.WriteJson(w);
             }
-            w.WritePropertyName("esp32");
-            WriteOutput(w, esp32);
-            w.WritePropertyName("hyperhdr");
-            WriteOutput(w, hyperHdr);
             w.WritePropertyName("govee");
             WriteOutput(w, govee);
             w.WritePropertyName("outputs");
