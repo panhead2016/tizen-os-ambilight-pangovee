@@ -1,0 +1,21 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://raw.githubusercontent.com/exzos28/tizen-os-ambilight/main/protocol/schemas/service/govee.schema.json",
+  "title": "ServiceGoveeMode",
+  "description": "The Govee output's runtime mode: the JSON carried as a string in the `govee` value of the `set-govee` command (see command-request.schema.json). Modes are runtime-only — never saved; an output restart returns to `ambilight`. `color` is required exactly when the mode is `manual` (not expressible in the schema; the service checks both).",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["mode"],
+  "properties": {
+    "mode": {
+      "title": "GoveeMode",
+      "enum": ["ambilight", "manual", "calibration"],
+      "description": "`ambilight`: the strip follows the captured picture. `manual`: the strip holds one solid colour (a lamp). `calibration`: one side of the strip at a time lights in a distinct colour, looping, so the zone mapping can be checked from the couch."
+    },
+    "color": {
+      "type": "string",
+      "pattern": "^#[0-9A-Fa-f]{6}$",
+      "description": "The manual mode's solid colour, `#RRGGBB`."
+    }
+  }
+}
