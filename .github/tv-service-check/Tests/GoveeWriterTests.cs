@@ -13,7 +13,12 @@
 // since v1.12.0 — the colour interpolator's easing arithmetic: the
 // convergence the design promises (within the send tolerance in 5
 // steps from the largest gliding gap, exact in 8), the scene-cut snap
-// boundary at SnapDelta, and per-segment / per-channel independence.
+// boundary at SnapDelta, and per-segment / per-channel independence;
+// and — since v1.13.0 — the colour-rate cap's slot arithmetic (the
+// gate that replaced the easer in the send path: open/closed at the
+// slot boundary, slots spent never banked). The interpolator checks
+// stay because the class is retained in the tree, unwired — they pin
+// its arithmetic, not the send path, which no longer consults it.
 // The threading itself — continuations, teardown with writes in
 // flight — is hardware-proven only; what is tested here is the
 // bookkeeping it relies on.
@@ -160,8 +165,39 @@ namespace Service
             window.RecordAbandon(t0 + GoveeAbandonGuard.WindowMs + 1, out _, out int winLate);
             Check(winLate == 2, "guard: an abandon older than the window ages out of the count");
 
-            // ---- the interpolator (v1.12.0): the working colours chase
-            // the target on a fixed tick — half the remaining gap per
+            // ---- the colour-rate cap (v1.13.0): one colour write per
+            // slot, slots spent never banked. The writer peeks with
+            // IsOpen and records a successful issue with Consume; the
+            // arithmetic below is the whole contract.
+            var cap = new GoveeColourCap();
+            Check(GoveeColourCap.SlotMs == 100, "cap: the slot is 100 ms (10 colour writes/second)");
+            Check(cap.IsOpen(t0) && cap.NextSlotTicks == 0,
+                "cap: a fresh gate is open (a session's first colour write is immediate)");
+            Check(cap.IsOpen(t0) && cap.NextSlotTicks == 0,
+                "cap: asking does not consume the slot");
+            cap.Consume(t0);
+            Check(cap.NextSlotTicks == t0 + GoveeColourCap.SlotMs && !cap.IsOpen(t0 + 99),
+                "cap: an issue closes the gate until the slot ends");
+            Check(cap.IsOpen(t0 + 100), "cap: the gate reopens exactly one slot after the issue");
+            cap.Consume(t0 + 100);
+            Check(!cap.IsOpen(t0 + 199) && cap.IsOpen(t0 + 200),
+                "cap: slots chain from each issue, not from a fixed grid");
+            // No banking: after a long quiet stretch the gate is open
+            // ONCE — the next issue starts a fresh slot, so a burst of
+            // pent-up groups cannot drain back-to-back.
+            var idle = new GoveeColourCap();
+            idle.Consume(t0);
+            Check(idle.IsOpen(t0 + 60_000), "cap: after a quiet stretch the gate is open");
+            idle.Consume(t0 + 60_000);
+            Check(idle.NextSlotTicks == t0 + 60_100 && !idle.IsOpen(t0 + 60_050),
+                "cap: an idle gate banks nothing (the post-idle issue opens a normal slot)");
+
+            // ---- the interpolator (v1.12.0; RETAINED BUT UNWIRED
+            // since v1.13.0 — these checks pin the class's arithmetic,
+            // which stays in the tree under the nothing-deleted
+            // convention; the send path no longer consults it): the
+            // working colours chase the target on a fixed tick — half
+            // the remaining gap per
             // step, minimum one count, never overshooting — so the lamp
             // is sent in-between colours instead of stepping between
             // capture snapshots; a per-segment jump past SnapDelta is a
