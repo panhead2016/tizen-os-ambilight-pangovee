@@ -1360,6 +1360,15 @@ export interface GoveeOutputEnabled {
    */
   zones: number
   /**
+   * Epoch milliseconds of the last connection-state change (output start, session established,
+   * session lost). The app measures the current state's age from it: a fresh outage shows as a
+   * reconnect in flight and only becomes an error once it persists. Missing from services older
+   * than 1.8.1.
+   *
+   * @minimum 0
+   */
+  stateSince: number
+  /**
    * Colour frames written since the output started. GATT writes are without response: written, not
    * necessarily applied.
    *
