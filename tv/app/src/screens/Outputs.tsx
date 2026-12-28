@@ -380,7 +380,12 @@ export function Outputs(p: ScreenProps) {
                 <div><dt>Frames sent</dt><dd class="ui-num">{gov.framesSent} · {gov.writeErrors} failed</dd></div>
                 <div><dt>Notifications</dt><dd class="ui-num">{gov.notifications}</dd></div>
               </dl>
-              {gov.lastError && <p class="out-error" role="alert">{gov.lastError}</p>}
+              {/* The error text only when the verdict IS Error: lastError is
+                  history (the service keeps the last failure after a heal),
+                  so showing it whenever set left a permanent red alert on a
+                  working card. During the reconnect grace and while
+                  connected, the pill above carries the state. */}
+              {grow.value === 'Error' && gov.lastError && <p class="out-error" role="alert">{gov.lastError}</p>}
             </>
           )}
 
