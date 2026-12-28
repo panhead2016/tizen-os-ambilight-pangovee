@@ -1352,6 +1352,14 @@ export interface GoveeOutputEnabled {
    */
   session: 'none' | 'aes_rc4_psk'
   /**
+   * Per-segment colour zones in use: the segment count when the output sends per-segment colours
+   * (the 14-segment layout), or 0 when the whole strip gets one averaged colour. Missing from
+   * services older than 1.8.0.
+   *
+   * @minimum 0
+   */
+  zones: number
+  /**
    * Colour frames written since the output started. GATT writes are without response: written, not
    * necessarily applied.
    *
