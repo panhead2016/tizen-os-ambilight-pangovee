@@ -1,6 +1,6 @@
 {
   "request": "command",
   "command": "set-outputs",
-  "outputs": "{\"esp32\":{\"enabled\":true},\"hyperhdr\":{\"enabled\":true,\"host\":\"192.168.1.50\",\"port\":19400,\"priority\":150,\"fullFrame\":true}}",
+  "outputs": "{\"govee\":{\"enabled\":true,\"brightness\":80,\"satBoost\":2,\"subtitleFilter\":false,\"zoneStart\":3,\"zoneFlip\":true}}",
   "id": "7"
 }
