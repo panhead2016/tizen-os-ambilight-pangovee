@@ -37,6 +37,7 @@ namespace Service
         private EdgeFrame _pending;                 // mailbox, swapped atomically
         private BluetoothGattClient _client;        // owned by the worker thread
         private BluetoothGattCharacteristic _write; // resolved after each connect
+        private BluetoothGattCharacteristic _read;  // ditto; notifications counted from it
         private volatile string _dropReason;        // set by the connection-state event
         private volatile string _foundAddress;      // scan result (worker + scan event)
         private volatile string _foundName;
@@ -47,6 +48,7 @@ namespace Service
         private int _consecutiveFailures;           // reset by the first successful colour write
         private long _framesSent;
         private long _writeErrors;
+        private long _notifications;
         private volatile string _lastError;
 
         public GoveeBleOutput(GoveeSettings settings, Action<string, string> log)
@@ -76,6 +78,7 @@ namespace Service
             w.WriteBoolean("connected", IsConnected);
             w.WriteNumber("framesSent", Interlocked.Read(ref _framesSent));
             w.WriteNumber("writeErrors", Interlocked.Read(ref _writeErrors));
+            w.WriteNumber("notifications", Interlocked.Read(ref _notifications));
             w.WriteString("lastError", _lastError);
             w.WriteEndObject();
         }
@@ -199,27 +202,121 @@ namespace Service
                 // The reference implementation writes without response
                 // (runtime/link.py:33 in ha-govee-led-ble).
                 write.WriteType = BluetoothGattWriteType.NoResponse;
+                // The reference's _prepare (runtime/link.py:131-136) also
+                // resolves the READ characteristic and fails the connect
+                // without it: every lamp reply arrives on it.
+                var read = service.GetCharacteristic(GoveeProtocol.ReadUuid)
+                    ?? throw new InvalidOperationException($"Govee read characteristic {GoveeProtocol.ReadUuid} not found on {address}");
 
                 Volatile.Write(ref _client, client);
                 _write = write;
+                _read = read;
                 _dropReason = null;
                 _deviceAddress = address;
                 _deviceName = name;
+
+                // The reference's post-connect ritual, before any control
+                // frame (runtime/link.py:138-185): read the encryption
+                // marker if the lamp carries one, then subscribe to
+                // notifications on the read characteristic. v1.6.1 skipped
+                // both and the lamp dropped the link within seconds.
+                string markerLabel = ReadEncryptionMarker(client, service);
+
+                read.ValueChanged += OnReadValueChanged;
+                var cccd = read.GetDescriptor(GoveeProtocol.CccdUuid)
+                    ?? throw new InvalidOperationException($"Govee notification descriptor {GoveeProtocol.CccdUuid} not found on {address}");
+                cccd.Value = new byte[] { 0x01, 0x00 };
+                if (!client.WriteValueAsync(cccd).GetAwaiter().GetResult())
+                    throw new InvalidOperationException("enabling Govee notifications returned false");
 
                 // Power on and apply the configured brightness cap once per
                 // connection; colour frames then follow at capture rate.
                 WritePacket(GoveeProtocol.Power(true));
                 WritePacket(GoveeProtocol.Brightness(_settings.Brightness));
-                _log("GoveeConnected", Invariant($"{name} ({address}) segments={_settings.SegmentCount} brightness={_settings.Brightness}"));
+                _log("GoveeConnected", Invariant($"{name} ({address}) segments={_settings.SegmentCount} brightness={_settings.Brightness} marker={markerLabel}"));
             }
             catch
             {
                 try { client.ConnectionStateChanged -= OnConnectionStateChanged; } catch { }
+                DetachRead();
                 try { client.Dispose(); } catch { }
                 Volatile.Write(ref _client, null);
                 _write = null;
                 throw;
             }
+        }
+
+        // Reads the encryption-marker characteristic (…2b12) when the lamp
+        // has one and logs what it declares, as a "GoveeMarker" event. Runs
+        // BEFORE any write, like the reference's _prepare
+        // (runtime/link.py:138-142 feeding EncryptionSession.select).
+        //
+        // This build proceeds with plaintext control frames whatever the
+        // marker says — the logged classification is the discriminating
+        // evidence. If a lamp's marker proves to be v1 or v2, the follow-up
+        // is porting the reference's handshake for that scheme; plaintext
+        // frames must never silently stand in for it.
+        //
+        // A failed read is not fatal: the reference's case #651 is a lamp
+        // whose 2b12 carries unrelated OTA data, so the value is only ever
+        // classified, never trusted. Returns the label for GoveeConnected.
+        private string ReadEncryptionMarker(BluetoothGattClient client, BluetoothGattService service)
+        {
+            var markerChar = service.GetCharacteristic(GoveeProtocol.EncryptionUuid);
+            if (markerChar == null) return "none";
+            try
+            {
+                var readTask = client.ReadValueAsync(markerChar);
+                if (!readTask.Wait(ConnectTimeoutMs, _cts.Token))
+                {
+                    _log("GoveeMarker", Invariant($"read of {GoveeProtocol.EncryptionUuid} timed out; continuing without the marker"));
+                    return "read-failed";
+                }
+                if (!readTask.Result)
+                {
+                    _log("GoveeMarker", Invariant($"read of {GoveeProtocol.EncryptionUuid} returned false; continuing without the marker"));
+                    return "read-failed";
+                }
+                byte[] raw = markerChar.Value ?? Array.Empty<byte>();
+                var marker = GoveeMarkerParser.ParseMarker(raw);
+                _log("GoveeMarker", Invariant($"raw={ToHex(raw)} session={marker.Label} version={marker.Version}"));
+                return marker.Label;
+            }
+            catch (Exception ex)
+            {
+                if (_cts.IsCancellationRequested) throw;
+                _log("GoveeMarker", Invariant($"read of {GoveeProtocol.EncryptionUuid} failed: {ex.Message}; continuing without the marker"));
+                return "read-failed";
+            }
+        }
+
+        private static string ToHex(byte[] bytes)
+        {
+            if (bytes == null || bytes.Length == 0) return "";
+            var chars = new char[bytes.Length * 2];
+            const string digits = "0123456789abcdef";
+            for (int i = 0; i < bytes.Length; i++)
+            {
+                chars[2 * i] = digits[bytes[i] >> 4];
+                chars[2 * i + 1] = digits[bytes[i] & 0xF];
+            }
+            return new string(chars);
+        }
+
+        // Lamp replies (handshake answers, query answers, confirmations)
+        // arrive as notifications on the read characteristic. This build
+        // drains and counts them; the count is exposed in the status.
+        private void OnReadValueChanged(object sender, ValueChangedEventArgs e)
+        {
+            Interlocked.Increment(ref _notifications);
+        }
+
+        private void DetachRead()
+        {
+            var read = _read;
+            _read = null;
+            if (read == null) return;
+            try { read.ValueChanged -= OnReadValueChanged; } catch { }
         }
 
         // Scans until a device whose advertised name starts with the configured
@@ -317,6 +414,7 @@ namespace Service
         {
             var client = Interlocked.Exchange(ref _client, null);
             _write = null;
+            DetachRead();
             if (client == null) return;
             try { client.ConnectionStateChanged -= OnConnectionStateChanged; } catch { }
             try { client.DisconnectAsync().Wait(1000); } catch { }
