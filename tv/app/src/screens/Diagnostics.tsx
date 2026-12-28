@@ -462,6 +462,7 @@ function Outputs({ link, controllers, prev }: { link: ServiceLink; controllers: 
         {gov?.enabled && (
           <Facts rows={[
             ['Session', gov.session === 'aes_rc4_psk' ? 'aes_rc4_psk · encrypted' : 'none · plaintext'],
+            ['Zones', gov.zones > 0 ? `${gov.zones} segments` : 'Whole strip'],
             ['Device', `${gov.deviceName ?? '—'} · ${gov.deviceAddress ?? '—'}`],
             ['Frames sent', `${gov.framesSent} · ${gov.writeErrors} failed`],
             ['Notifications', String(gov.notifications)],
