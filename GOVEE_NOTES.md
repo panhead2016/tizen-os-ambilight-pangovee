@@ -1394,3 +1394,19 @@ timeout value cannot cure. What changes is the COST per stall:
 ~1.5 s frozen + ~2 s reconnect instead of 3–6 s + reconnect. Dalton
 judges it by feel (does the lag still annoy?) and the log judges it
 by the new kind tags on each `GoveeDisconnected` line.
+
+Validation (local, before pushing): API6 check build 0 warnings /
+0 errors (warnaserror); full test suite ALL TESTS PASSED;
+sync-versions `--check` clean. Shipped: pushed as five commits
+ending at `604ad8c5` (package.json "release: v1.8.2" at `d813249c`,
+then this section's notes commit); `GoveeBleOutput.cs` verified
+byte-exact on read-back. Build run
+https://github.com/panhead2016/tizen-os-ambilight-pangovee/actions/runs/52253431670
+— conclusion **success**. Default `tv-package` artifact:
+`ambilight-tv-v1.8.2.wgt`, 295,005 bytes, SHA-256
+`7acc9c522afb07170e47957f74dbe73e1ee9ec29acd1503de3d33a33cd7cb440`
+(matched the artifact's own SHA256SUMS-tv.txt), saved to the goal's
+`files/` folder. Next step is Dalton's: install v1.8.2 (restarts the
+service), log receiver running, bright video — then read the drop
+count, the freeze length by feel, and the kind tag on each
+`GoveeDisconnected` line.
