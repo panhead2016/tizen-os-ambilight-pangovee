@@ -47,6 +47,7 @@
     <Compile Include="GoveeCryptoTests.cs" />
     <Compile Include="GoveeWatchdogTests.cs" />
     <Compile Include="GoveeZonesTests.cs" />
+    <Compile Include="GoveePaintTests.cs" />
     <Compile Include="GoveeWriterTests.cs" />
     <Compile Include="VideoPlaneTests.cs" />
     <Compile Include="ParallelCaptureTests.cs" />
