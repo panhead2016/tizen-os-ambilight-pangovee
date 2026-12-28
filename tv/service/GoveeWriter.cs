@@ -34,6 +34,12 @@ namespace Service
     // Since v1.12.0 the file also carries the colour interpolator: the
     // working colours the writer plans from, eased toward the capture's
     // targets so the strip glides between frames instead of stepping.
+    // Since v1.13.0 the interpolator is UNWIRED from the send path (it
+    // stays in this file — retained, tested, and commented at its class —
+    // per the project's nothing-deleted convention) and the file carries
+    // the colour-rate cap instead: GoveeColourCap, the slot gate that
+    // holds colour writes to 10/second while the writer plans from the
+    // newest desired state's exact colours again.
 
     // One desired strip state, published by the worker (planner side) and
     // consumed by the writer. Immutable: a state is never mutated after
@@ -353,9 +359,66 @@ namespace Service
         public int Consecutive { get { lock (_gate) return _consecutive; } }
     }
 
+    // The colour-rate cap (v1.13.0): a pure slot gate the writer consults
+    // before issuing a colour write. One slot per SlotMs; a colour write
+    // may issue only while the gate is open, and issuing consumes the
+    // slot — the next opens SlotMs after that issue. Slots are spent,
+    // never banked: the gate's state is a single deadline, not a token
+    // count, so after a long quiet stretch the gate is simply open and
+    // there is no catch-up burst. Asking (IsOpen) never consumes, so a
+    // write that then fails to issue (the in-flight budget was busy with
+    // a heartbeat) does not waste the slot. Writer-thread only, like the
+    // planner it gates — no locking.
+    //
+    // Why a cap at all: the lamp displays a settled colour perfectly and
+    // smears a fast stream. Dalton's v1.12.1 evidence splits cleanly —
+    // "color looks great on solids," while the fast rotating-gradient
+    // test at ~32 writes/s of easer intermediates and resends rendered
+    // as faint, barely-tracking mud. The two send rates Dalton ever
+    // praised were v1.7.1's ~7.5 writes/s (whole-strip) and v1.8.0's
+    // sparse delta-only zone stream; every build since pushed the rate
+    // up and read worse. The capture source itself produces only ~7 new
+    // frames a second, so 10 writes/s (SlotMs = 100) sits just above the
+    // source rate and both praised rates, with headroom for a repaint's
+    // groups to spread across consecutive slots. The gate governs
+    // COLOUR writes only — zone groups and whole-strip paints. The
+    // heartbeat (fixed 2 s) and the connect one-shots (power,
+    // brightness) are session upkeep and never wait for a slot; the
+    // planner's 5 s full refresh rides the cap like any other colour
+    // write (see GOVEE_NOTES v1.13.0 for why it needs no exemption).
+    sealed class GoveeColourCap
+    {
+        public const int SlotMs = 100;   // 10 colour writes per second
+
+        private long _nextSlotTicks;     // 0: a session's first colour write is immediate
+
+        // The next tick at which a colour write may issue.
+        public long NextSlotTicks => _nextSlotTicks;
+
+        // True when a colour write may issue now. A peek — asking never
+        // consumes the slot.
+        public bool IsOpen(long nowTicks) => nowTicks >= _nextSlotTicks;
+
+        // Record that a colour write issued at nowTicks: the next slot
+        // opens SlotMs after it.
+        public void Consume(long nowTicks) => _nextSlotTicks = nowTicks + SlotMs;
+    }
+
     // The colour interpolator (v1.12.0): the pure easing the writer plans
     // from, so the strip glides between capture frames instead of stepping
     // between them.
+    //
+    // RETAINED BUT UNWIRED since v1.13.0: the writer no longer plans
+    // from this class — it plans from the newest desired state's exact
+    // colours, under the rate cap above. The v1.12.x TV tests indicted
+    // the glide itself on this lamp: easing between saturated hues in
+    // RGB space routes through desaturated chord colours, so at the
+    // send rates the glide needs, the strip lives in muddy in-between
+    // states (and the stream itself floods the lamp — see
+    // GoveeColourCap). The class stays in the tree, with its tests,
+    // because the project's convention is that nothing is deleted and
+    // the arithmetic below is proven if a future lamp ever wants it.
+    // See GOVEE_NOTES (v1.13.0).
     //
     // The capture delivers a new target roughly every 140 ms (~7 fps);
     // until v1.11.0 the writer planned straight from the newest target,
