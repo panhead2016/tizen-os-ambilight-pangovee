@@ -23,6 +23,9 @@ namespace Service
         private volatile CaptureSettings _captureSettings;
         private CaptureSources _capture;
         private System.Threading.Timer _resources;
+        // Wall-clock gap detector for the resources timer: a gap means the process
+        // was frozen while the TV slept (see WatchdogPolicy).
+        private readonly WakeGapDetector _wakeGap = new WakeGapDetector();
         private ProcessStats.Sample _lastStats;
         private Dictionary<string, long> _lastThreads = new Dictionary<string, long>();
         // The software capture (TVs without the hardware one); loaded on its first run, capture thread only.
@@ -111,6 +114,7 @@ namespace Service
         protected override void OnCreate()
         {
             base.OnCreate();
+            _createdTickMs = Environment.TickCount64;
             _version = ReadVersion();
 
             // The launcher's saved outputs (set-outputs) if there are valid ones, otherwise
@@ -163,10 +167,24 @@ namespace Service
             _lastStats = ProcessStats.Read();
             _lastThreads = ProcessStats.ReadThreads();
             _resources = new System.Threading.Timer(_ => LogResources(), null, 30_000, 30_000);
+
+            // The wake watchdog: a recurring system alarm that relaunches this
+            // service if standby killed it (see WatchdogPolicy).
+            RegisterWatchdogAlarm();
         }
 
         private void LogResources()
         {
+            // A wall-clock gap since the previous tick means the process was
+            // frozen while the TV slept (the monotonic clock the stats below
+            // use cannot see it). The health check decides what to repair.
+            long gapMs = _wakeGap.Feed(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
+            if (gapMs > 0)
+            {
+                SendLog("WakeGap", Invariant($"gapMs={gapMs}"));
+                WatchdogTick("wake-gap");
+            }
+
             var now = ProcessStats.Read();
             var threads = ProcessStats.ReadThreads();
             double cpu = ProcessStats.CpuPercent(_lastStats, now);
@@ -323,6 +341,75 @@ namespace Service
 
         #endregion
 
+        #region Watchdog (wake / rejoin)
+
+        // This service's own appid (tizen-manifest.xml): the watchdog alarm's
+        // AppControl targets it explicitly — the alarm API only accepts an
+        // explicit app_control for a service application, and only because the
+        // manifest declares a background category.
+        private const string ServiceAppId = "fCAYP0k0uD.Service";
+        private const string WatchdogCommand = "watchdog";
+        // How long after a start "no chosen source yet" is still just starting.
+        private const long CaptureSettleMs = 30_000;
+        private long _createdTickMs;
+
+        // Registers the recurring alarm that keeps this service alive across
+        // standby (WatchdogPolicy has the reasoning). Alarms are held by the
+        // system alarm manager, not by this process: they survive the process
+        // being killed, but an install/update cancels them, so every start
+        // re-registers — CancelAll first, so there is always exactly one.
+        // Deliberately NOT cancelled in OnTerminate: a graceful termination is
+        // exactly what the alarm exists to undo. (The one visible consequence:
+        // the launcher's diagnostic "stop" is also undone, within one period.)
+        // Fully guarded: if the alarm API refuses on this TV the service must
+        // still start and run exactly as before — the failure is in the log.
+        private void RegisterWatchdogAlarm()
+        {
+            try
+            {
+                AlarmManager.CancelAll();
+                var control = new AppControl
+                {
+                    ApplicationId = ServiceAppId,
+                    Operation = AppControlOperations.Default,
+                };
+                control.ExtraData.Add("command", WatchdogCommand);
+                var alarm = AlarmManager.CreateAlarm(WatchdogPolicy.AlarmPeriodSec, WatchdogPolicy.AlarmPeriodSec, control);
+                SendLog("WatchdogAlarm", Invariant($"registered id={alarm.AlarmId} period={WatchdogPolicy.AlarmPeriodSec}s"));
+            }
+            catch (Exception ex)
+            {
+                SendLog("WatchdogAlarmError", ex.Message);
+            }
+        }
+
+        // The health check behind every watchdog tick (alarm delivery, or a
+        // wake gap on the resources timer): repair only what is broken and
+        // leave a healthy service — and a user's pause — exactly as it is
+        // (WatchdogPolicy). Runs on the main thread for alarm deliveries and
+        // on a timer thread for wake gaps; everything it touches (capture
+        // Restart, the output's ReconnectNow, the log) is thread-safe.
+        private void WatchdogTick(string source)
+        {
+            var did = new List<string>();
+            var capture = _capture;
+            bool settled = Environment.TickCount64 - _createdTickMs >= CaptureSettleMs;
+            if (WatchdogPolicy.ShouldRestartCapture(capture != null, capture?.IsPaused ?? false, capture?.Chosen != null, settled))
+            {
+                capture.Restart();
+                did.Add("capture-restart");
+            }
+            var govee = _govee;
+            if (WatchdogPolicy.ShouldReconnectGovee(govee != null, govee?.IsConnected ?? false))
+            {
+                govee.ReconnectNow();
+                did.Add("govee-reconnect");
+            }
+            SendLog("WatchdogTick", $"source={source} {(did.Count == 0 ? "healthy" : string.Join("+", did))}");
+        }
+
+        #endregion
+
         #region Commands and app control
 
         // Launcher commands (StatusPort → ServiceCommands), on the main thread.
@@ -337,6 +424,7 @@ namespace Service
             try { if (e.ReceivedAppControl.ExtraData.TryGet("command", out string c)) command = c; } catch { }
 
             if (command == "stop") { _resources?.Dispose(); _capture?.Dispose(); Exit(); }
+            else if (command == WatchdogCommand) WatchdogTick("alarm");
             else if (command == "start")
             {
                 // The service is already running (it starts with the TV, or this launch just
