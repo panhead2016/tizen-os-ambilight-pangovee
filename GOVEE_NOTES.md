@@ -3359,4 +3359,20 @@ direct wake hook for a service app is thinking of UI apps.
 
 ### Ship record
 
-(Completed after the CI build, below.)
+10 content commits ending at **97bf5424** ("docs: v1.15.1 wake
+rejoin investigation + build notes"); `Service_App.cs`,
+`WatchdogPolicy.cs` and `tizen-manifest.xml` verify-file exact
+matches against the remote. Build run **52456526730** — conclusion
+**success** outright (the stale flatc step that made v1.15.0's run
+read "failure" was already gone from build.yml).
+https://github.com/panhead2016/tizen-os-ambilight-pangovee/actions/runs/52456526730
+Artifact `tv-package` (default), `ambilight-tv-v1.15.1.wgt`,
+**262,305 bytes**, SHA-256
+**42f7a2537b14ed9e50e776a8a104dfddaa7ddbf001d7871ae62e183a44e64c4c**
+— verified against the artifact's own SHA256SUMS-tv.txt, and the
+packaged `tizen-manifest.xml` was read back out of the .wgt to
+confirm version 1.15.1, the `media` background category and the
+three new privileges all made it in. Saved to the goal's `files/`
+folder. Next step is Dalton's: install v1.15.1 (own certificate)
+and run the retest protocol above — the log's `WatchdogAlarm` line
+is the first thing to look for.
