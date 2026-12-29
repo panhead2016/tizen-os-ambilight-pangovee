@@ -21,6 +21,7 @@ namespace Service
             LazyLoadTests();
             GoveeCryptoTests();
             GoveeWatchdogTests();
+            WatchdogPolicyTests();
             GoveeZonesTests();
             GoveePaintTests();
             GoveeColourTests();
