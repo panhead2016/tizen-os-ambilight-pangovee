@@ -3195,3 +3195,168 @@ Google.FlatBuffers.dll in the .tpk) DID land — that was the
 fix that let the package job succeed. Next step is Dalton's:
 install v1.15.0 (own certificate) and run the retest
 protocol above.
+
+## v1.15.1 — wake rejoin: the service comes back by itself (2026-12-28)
+
+Tonight's evidence, log-verified: v1.15.0 ran one boot 17:41:23 →
+22:34:38 (240k frames, healthy counters, zero video-plane joins), then
+the log stops mid-flow — no error, no disconnect — because the TV went
+to sleep. On wake the launcher showed "Ambilight service is not
+running"; Dalton pressed Start and it reconnected instantly. The
+service was never broken. Only the wake trigger was missing. Dalton:
+he does not want to "find the app then click Start" after every wake.
+
+### Investigation (the three questions, answered from the code)
+
+1. **How the service starts at boot:** the manifest declaration.
+   `tv/service/tizen-manifest.xml`'s `<service-application>` carries
+   `on-boot="true"` — Tizen launches the service application when the
+   TV boots. There is no other starter: no app-control registration,
+   and the launcher does not launch it in normal operation.
+2. **How the UI's Start works:** `tv/app/src/data/service.ts`
+   `start()` sends `launchAppControl` with an AppControl (operation
+   default, extra data `command=start`) to `fCAYP0k0uD.Service`.
+   Launching an AppControl **creates the service process if it is not
+   running** (its `OnCreate` does the full init); if it is running, the
+   control lands in `OnAppControlReceived`, whose "start" branch
+   refreshes in place (discovery trigger, `ReconnectNow()`, capture
+   `Restart()`). The status check that produced the banner is the
+   message port: `requestRemoteMessagePort` throws NotFoundError
+   while the service's port is not registered.
+3. **Why wake doesn't retrigger it:** `on-boot` fires at a boot, and a
+   wake from standby (Samsung's Instant On suspend) is not a boot.
+   The process does not survive standby on this TV: on wake the port
+   was NotFound — a merely frozen process keeps its registered remote
+   port — and the old boot produced no further log lines. (Whether
+   the kill happens at sleep entry or at wake can't be told from
+   outside, and doesn't change the fix.) Tizen service applications
+   *can* be suspended rather than killed on some profiles (docs:
+   service apps can enter the suspended state since 2.4), so the fix
+   covers that variant too.
+
+### What shipped — three layers, in order of preference
+
+**Layer 1 — a recurring system alarm relaunches the dead service.**
+In `OnCreate` the service registers an alarm with the system alarm
+manager: `AlarmManager.CancelAll()`, then `CreateAlarm(180, 180,
+control)` whose control is an explicit AppControl for
+`fCAYP0k0uD.Service` (operation default, extra data
+`command=watchdog`). Alarms are held by the system, not the process,
+so they survive the standby kill; a tick that finds the service dead
+launches it through the same AppControl path as Start (and `OnCreate`
+does the real work). A tick that finds it alive is delivered to
+`OnAppControlReceived` and answered by the health check (below) —
+a healthy service is left exactly as it is. Two platform requirements
+came out of the docs and are now in the manifest:
+
+- **A background category.** The native alarm API is explicit: an
+  alarm whose app_control names a service application "is only
+  allowed to run on which has Background Category". The manifest
+  never declared one (the service ran anyway — TV enforcement of the
+  general background policy is evidently lax — but the alarm
+  manager's check is a hard one). Added
+  `<background-category value="media"/>`: the service exists to
+  follow media playback, and unlike `background-network` it carries
+  no documented stop-when-the-network-drops rule.
+- **Privileges** `alarm.get` + `alarm.set` (the .NET alarm guide)
+  and `appmanager.launch` (additionally required for alarm
+  scheduling since Tizen 4.0, per the native API).
+
+Registration facts that shaped the code: an install/update **cancels
+the app's alarms**, so registration happens at every `OnCreate`
+(CancelAll first — always exactly one); the alarm is deliberately
+**not** cancelled in `OnTerminate`, because a graceful termination
+is exactly what it exists to undo (consequence, accepted: the
+launcher's diagnostic "stop" is also undone within one period). The
+delay/period form (`alarm_schedule_after_delay` underneath) is the
+variant that does not turn the LCD on at expiry. The Alarm API is
+supported on this profile: Samsung's TizenFX support table lists
+`Tizen.Applications.Alarm.dll` as TV = Yes, and the API6 check build
+below compile-verifies every call used. Period 180 s: worst case
+one period between wake and relaunch, and the ticks are provably
+harmless while healthy.
+
+**Layer 2 — wake-gap self-recovery, for the frozen variant.** If a
+standby mode freezes the process instead of killing it, the alarm is
+unnecessary: the 30 s resources timer simply fires late.
+`WakeGapDetector` (in the new `WatchdogPolicy.cs`) is fed
+**wall-clock** time from `LogResources` — the monotonic clock stops
+during suspend-to-RAM and cannot see the gap — and a gap over
+120 s logs `WakeGap` and runs the same health check.
+
+**The health check (`WatchdogPolicy`, shared by both layers):**
+restart capture only if it is present, settled (≥30 s since start —
+an alarm tick can be the control that launched the service, and "no
+chosen source yet" is a starting capture's normal state), not paused,
+and has no chosen source; `ReconnectNow()` the Govee output only if
+it is present and not connected. Anything else logs
+`WatchdogTick source=… healthy` and changes nothing. A full "start"
+refresh on a timer was rejected: it restarts capture (a visible
+frame gap) and ends a user's pause, every tick, forever.
+
+**Layer 3 — the launcher heals itself on open (fallback).**
+`tv/app/src/data/service.ts`: when a status poll finds the port
+missing (`not-running` — the process is provably gone), the client
+now fires the same launch as the Start button automatically,
+throttled to one attempt per 10 s while it stays down, the throttle
+resetting whenever the service answers. The banner and its Start
+button remain as the manual path. If both service-side layers fail
+on this firmware, opening the app — which Dalton did anyway tonight
+— is enough; no click.
+
+**Considered and not shipped:** `Tizen.System.Display.StateChanged`
+(a real API6 surface) as the wake signal — it only reaches a process
+that survived standby, where the gap detector already covers the
+same ground, and it costs a new privilege/API risk. There is **no**
+resume/wake lifecycle event for .NET service applications on this
+profile (`ServiceApplication` has no OnResume); anyone claiming a
+direct wake hook for a service app is thinking of UI apps.
+
+### Platform limits, stated plainly
+
+- Whether the alarm manager fires *during* deep standby or defers
+  delivery to the wake is Samsung's implementation choice and cannot
+  be proven from here. Both outcomes end the same way: the service
+  is back within one period (≤3 min) of the wake, with no user
+  action. The first install's log is the test — see the retest
+  protocol.
+- If alarm registration is refused on the TV, `OnCreate` logs
+  `WatchdogAlarmError` with the reason and the service runs exactly
+  as v1.15.0 did; layers 2 and 3 still apply. Nothing about the
+  paint path, the panel, the modes, or the log feed changed.
+
+### Tests
+
+- New `WatchdogPolicyTests` (14 checks): the health check's truth
+  table (healthy / wedged / paused / still-starting / absent) and
+  the gap detector (baseline, ordinary ticks, exactly-threshold, a
+  one-hour suspension reported once, backward steps ignored).
+- Full suite: **ALL TESTS PASSED**. API6 check build: **0 warnings,
+  0 errors**. Protocol: check (34 fixtures), 73/73 package tests,
+  type-check — clean. App `tsc --noEmit && vite build` — clean.
+
+### Retest protocol (Dalton)
+
+1. Install v1.15.1 **signed with your own certificate**. If the
+   service isn't running after the install, open the app once (it
+   now starts the service by itself); the first start registers the
+   alarm. In the log: `WatchdogAlarm: registered id=… period=180s`
+   — or `WatchdogAlarmError`, which tells us layer 1 is refused on
+   this firmware and we lean on layers 2+3.
+2. Watch normally for ten minutes: the log should show
+   `WatchdogTick source=alarm healthy` every ~3 minutes, and
+   nothing on screen or the strip should so much as blink at those
+   moments.
+3. Let the TV sleep (or power it off with the remote) and wake it.
+   **Don't open the app.** Within ~3 minutes the backlight should
+   be back on its own. In the log, one of two signatures: a fresh
+   `Runtime: version=1.15.1` boot (the alarm relaunched the killed
+   service), or `WakeGap` + `WatchdogTick source=wake-gap` (it was
+   frozen, not killed, and healed itself).
+4. If neither happens, open the app: the banner should now clear
+   by itself within seconds, no Start press — that's layer 3, and
+   the log from steps 1–3 will say why layers 1–2 didn't fire.
+
+### Ship record
+
+(Completed after the CI build, below.)
