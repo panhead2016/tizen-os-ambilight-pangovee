@@ -33,6 +33,41 @@ export function createServiceClient(tz: TizenApi.Tizen): ServiceApi {
 
   const emit = (link: ServiceLink) => listeners.forEach((cb) => cb(link));
 
+  // Launches the service with the same AppControl as the Start button.
+  const launch = () =>
+    new Promise<void>((resolve, reject) => {
+      try {
+        const control = new tz.ApplicationControl(
+          'http://tizen.org/appcontrol/operation/default',
+          null, null, null,
+          [new tz.ApplicationControlData('command', ['start'])],
+        );
+        tz.application.launchAppControl(control, serviceAppId, () => resolve(), (err) => reject(new Error(err.message)));
+      } catch (e) {
+        reject(e instanceof Error ? e : new Error(String(e)));
+      }
+    });
+
+  // The service starts with the TV, but a wake from standby does not relaunch
+  // it (standby kills the process; only a real boot runs on-boot apps) — the
+  // service's own alarm watchdog is the primary fix for that (1.15.1). This is
+  // the fallback for when even that fails: while the launcher is open and the
+  // status port is missing (the service process is provably gone), launch it
+  // without waiting for the banner's Start press. Throttled: at most one
+  // attempt per AUTO_START_RETRY_MS while it stays down, and the throttle
+  // resets whenever the service answers, so a later death is retried at once.
+  const AUTO_START_RETRY_MS = 10000;
+  let lastAutoStartAt = 0;
+  let autoStartPending = false;
+  const maybeAutoStart = () => {
+    const now = Date.now();
+    if (autoStartPending || now - lastAutoStartAt < AUTO_START_RETRY_MS) return;
+    autoStartPending = true;
+    lastAutoStartAt = now;
+    const done = () => { autoStartPending = false; };
+    launch().then(done, (e) => { console.warn('Auto-start failed', e); done(); });
+  };
+
   // A reply carries the id of its request. A reply without one comes from a service that
   // predates ids and answers in request order: it settles the oldest command. A reply whose
   // id is no longer pending (it timed out) is dropped instead of answering another command.
@@ -57,6 +92,7 @@ export function createServiceClient(tz: TizenApi.Tizen): ServiceApi {
       }
       if (reply?.kind === 'status') {
         waitingSince = 0;
+        lastAutoStartAt = 0; // it answers: the next outage gets an immediate attempt
         emit({ kind: 'up', status: reply.status });
       } else if (reply?.kind === 'result') {
         settle(reply.id, reply.result);
@@ -115,6 +151,7 @@ export function createServiceClient(tz: TizenApi.Tizen): ServiceApi {
       } catch {
         waitingSince = 0;
         emit({ kind: 'down', reason: 'not-running' });
+        maybeAutoStart();
         return;
       }
       try {
@@ -133,19 +170,6 @@ export function createServiceClient(tz: TizenApi.Tizen): ServiceApi {
     setGovee: (mode) => send((id) => buildSetGoveeRequest(mode, { id })),
     setCapture: (capture) => send((id) => buildSetCaptureRequest(capture, { id })),
 
-    start() {
-      return new Promise<void>((resolve, reject) => {
-        try {
-          const control = new tz.ApplicationControl(
-            'http://tizen.org/appcontrol/operation/default',
-            null, null, null,
-            [new tz.ApplicationControlData('command', ['start'])],
-          );
-          tz.application.launchAppControl(control, serviceAppId, () => resolve(), (err) => reject(new Error(err.message)));
-        } catch (e) {
-          reject(e instanceof Error ? e : new Error(String(e)));
-        }
-      });
-    },
+    start: launch,
   };
 }
